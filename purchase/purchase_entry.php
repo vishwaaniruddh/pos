@@ -13,7 +13,7 @@
 			targetDiv1.innerHTML = "<div></div>";
 			if (input.value) {
 				//alert(input.value);
-				getData("itemsearch.php?qu=" + input.value), getDataitem("search.php?searchdata=" + input.value);
+				getData("itemsearch.php?qu=" + encodeURIComponent(input.value)), getDataitem("search.php?searchdata=" + encodeURIComponent(input.value));
 			}
 		}
 	}
@@ -320,10 +320,30 @@
 			}
 			if (elem[i].value == "" || elem[i].value == 0) {
 				alert("Please Enter Qty in Row Number " + (i + 1));
-				qty[i].focus();
+				elem[i].focus();
 				return false;
 			}
 		} //for loop
+
+		// Check for duplicate Item Names or Item Numbers within the same bill
+		var seenNames = {};
+		var seenNos = {};
+		for (i = 0; i < elem.length; i++) {
+			var nmKey = item_id[i].value.trim().toLowerCase();
+			var noKey = item_no[i].value.trim().toUpperCase();
+			if (seenNames[nmKey]) {
+				alert("Duplicate Item Name '" + item_id[i].value.trim() + "' in Row Number " + (i + 1));
+				item_id[i].focus();
+				return false;
+			}
+			seenNames[nmKey] = true;
+			if (seenNos[noKey]) {
+				alert("Duplicate Item Number '" + noKey + "' in Row Number " + (i + 1) + ". Please re-check Item Name.");
+				item_id[i].focus();
+				return false;
+			}
+			seenNos[noKey] = true;
+		}
 	} //end of function show
 	////remove div
 	function removeElement(divNum) {
@@ -345,39 +365,116 @@
 </script>
 <script>
 	//1st item ---------------------------
+	function incrementItemCodeJS(itm) {
+		itm = (itm || "").toUpperCase().trim();
+		if (itm === "" || itm === "1A0") return "AAAA";
+		var f = itm.substring(0, 1);
+		var s = itm.substring(1, 2);
+		var t = itm.substring(2, 3);
+		var u = itm.length > 3 ? itm.substring(3, 4) : "";
+
+		if (u === "") {
+			if (t === "Z") {
+				t = "A";
+				if (s === "Z") {
+					s = "A";
+					var fc = f.charCodeAt(0);
+					f = fc < 90 ? String.fromCharCode(fc + 1) : "A";
+				} else {
+					s = String.fromCharCode(s.charCodeAt(0) + 1);
+				}
+			} else {
+				t = String.fromCharCode(t.charCodeAt(0) + 1);
+			}
+			u = "A";
+		} else {
+			var uc = u.charCodeAt(0);
+			if (uc < 90) {
+				u = String.fromCharCode(uc + 1);
+			} else {
+				u = "A";
+				if (t === "Z") {
+					t = "A";
+					if (s === "Z") {
+						s = "A";
+						var fc2 = f.charCodeAt(0);
+						f = fc2 < 90 ? String.fromCharCode(fc2 + 1) : "A";
+					} else {
+						s = String.fromCharCode(s.charCodeAt(0) + 1);
+					}
+				} else {
+					t = String.fromCharCode(t.charCodeAt(0) + 1);
+				}
+			}
+		}
+		return "" + f + s + t + u;
+	}
+
 	function item_num1(id) {
 		try {
-			// alert(id);  
 			var thenum = id.replace(/^\D+/g, '');
-			// alert(thenum);
 			var elmnt = document.getElementById("item_no" + thenum);
-			var val = document.getElementById("textField" + thenum).value;
-			if (val != "") {
-				//alert(val);
-				$.ajax({
-					type: "POST",
-					url: "getmaxitemnumberdb.php", //page
-					data: "nm=" + val, //var send to page
-					cache: false,
-					success: function(msg) {
-						//alert(msg);
-						var jsdr = JSON.parse(msg);
-						//      alert(jsdr["numrows"]);
-						if (jsdr["numrows"] != "0") {
-							//alert(jsdr["item_num"]);
-							elmnt.value = jsdr["item_num"];
-							document.getElementById("item_cat" + thenum).value = jsdr["category"];
-							document.getElementById("cprice" + thenum).value = jsdr["costprice"];
-							document.getElementById("uprice" + thenum).value = jsdr["unitprice"];
-							document.getElementById("qty" + thenum).value = jsdr["qty"];
-							subtotal();
-						} else {
-							elmnt.value = jsdr["item_num"];
-							item_num1xx(elmnt, jsdr["item_num"]);
-						}
-					}
-				});
+			var nameEl = document.getElementById("textField" + thenum);
+			var val = nameEl.value.trim();
+			nameEl.value = val;
+
+			if (val === "") {
+				elmnt.value = "";
+				nameEl.dataset.lastCheckedName = "";
+				return;
 			}
+
+			// Avoid re-fetching / re-incrementing if user blurred without changing the name
+			if (nameEl.dataset.lastCheckedName === val && elmnt.value !== "") {
+				return;
+			}
+
+			// Collect item numbers currently assigned to OTHER rows in this form
+			var used = [];
+			var allNos = document.getElementsByClassName("item_no");
+			for (var i = 0; i < allNos.length; i++) {
+				if (allNos[i] !== elmnt && allNos[i].value.trim() !== "") {
+					used.push(allNos[i].value.trim().toUpperCase());
+				}
+			}
+
+			$.ajax({
+				type: "POST",
+				url: "getmaxitemnumberdb.php",
+				data: { nm: val, used: used },
+				cache: false,
+				success: function(msg) {
+					var jsdr = JSON.parse(msg);
+					if (parseInt(jsdr["numrows"], 10) > 0) {
+						elmnt.value = jsdr["item_num"];
+						elmnt.readOnly = true;
+						document.getElementById("item_cat" + thenum).value = jsdr["category"];
+						document.getElementById("cprice" + thenum).value = jsdr["costprice"];
+						document.getElementById("uprice" + thenum).value = jsdr["unitprice"];
+						document.getElementById("qty" + thenum).value = jsdr["qty"];
+						nameEl.dataset.lastCheckedName = val;
+						subtotal();
+					} else {
+						var candidate = jsdr["item_num"];
+						// Guard against concurrent AJAX calls assigning the same code to two rows
+						var currentNos = document.getElementsByClassName("item_no");
+						var taken = {};
+						for (var j = 0; j < currentNos.length; j++) {
+							if (currentNos[j] !== elmnt && currentNos[j].value.trim() !== "") {
+								taken[currentNos[j].value.trim().toUpperCase()] = true;
+							}
+						}
+						var guard = 0;
+						while (taken[candidate] && guard < 1000) {
+							candidate = incrementItemCodeJS(candidate);
+							guard++;
+						}
+						elmnt.value = candidate;
+						elmnt.readOnly = true;
+						nameEl.dataset.lastCheckedName = val;
+					}
+				}
+			});
 		} catch (ex) {
 			alert(ex);
 		}

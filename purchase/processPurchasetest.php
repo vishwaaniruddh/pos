@@ -1,129 +1,178 @@
 <?php 
-// include('config.php');
-include('../db_connection.php') ;
-$con=OpenSrishringarrCon();
-
+include('../db_connection.php');
+$con = OpenSrishringarrCon();
 
 ini_set('display_errors', 1);
 ini_set('display_startup_errors', 1);
 error_reporting(E_ALL);
 
+function incrementItemCodeServer($itm) {
+    $itm = strtoupper(trim($itm));
+    if ($itm === '' || $itm === '1A0') {
+        return 'AAAA';
+    }
+    $f = substr($itm, 0, 1);
+    $s = substr($itm, 1, 1);
+    $t = substr($itm, 2, 1);
+    $u = strlen($itm) > 3 ? substr($itm, 3, 1) : '';
 
-$bill_id=$_POST['bill_id']; 
-//echo $bill_id."<br>";
-$bill_date=$_POST['bill_date'];
-$supp_id=$_POST['supp_id'];
-//echo $supp_id."<br>";
+    if ($u === '') {
+        if ($t === 'Z') {
+            $t = 'A';
+            if ($s === 'Z') {
+                $s = 'A';
+                $fc = ord($f);
+                $f = ($fc < 90) ? chr($fc + 1) : 'A';
+            } else {
+                $s = chr(ord($s) + 1);
+            }
+        } else {
+            $t = chr(ord($t) + 1);
+        }
+        $u = 'A';
+    } else {
+        $uc = ord($u);
+        if ($uc < 90) {
+            $u = chr($uc + 1);
+        } else {
+            $u = 'A';
+            if ($t === 'Z') {
+                $t = 'A';
+                if ($s === 'Z') {
+                    $s = 'A';
+                    $fc = ord($f);
+                    $f = ($fc < 90) ? chr($fc + 1) : 'A';
+                } else {
+                    $s = chr(ord($s) + 1);
+                }
+            } else {
+                $t = chr(ord($t) + 1);
+            }
+        }
+    }
+    return $f . $s . $t . $u;
+}
 
-$myitemid=$_POST['myitemid']; //name of item
-//print_r($myitemid);
-$item_cat=$_POST['item_cat'];
-//echo $item_cat."<br>"; //cat of item
-$item_no=$_POST['item_no'];
-//echo $item_no."<br>";//Number of item
-$cprice=$_POST['cprice'];
-//print_r($cprice)."<br>";
-$uprice=$_POST['uprice'];
-//echo $uprice."<br>";
-$qty=$_POST['qty'];
-$totalqty=$_POST['totalqty'];
-$totalamt=$_POST['totalamt'];
-$payamt=$_POST['payamt'];
-$distype=$_POST['distype'];
-$discount=$_POST['per'];
+function getNextFreeItemNumber($con, $preferred) {
+    $candidate = strtoupper(trim($preferred));
+    if ($candidate === '') {
+        $resf = mysqli_query($con, "SELECT item_number FROM phppos_items WHERE item_number REGEXP '^[A-Z]{4}$' ORDER BY item_number DESC LIMIT 1");
+        if ($resf && mysqli_num_rows($resf) > 0) {
+            $rowf = mysqli_fetch_row($resf);
+            $candidate = incrementItemCodeServer($rowf[0]);
+        } else {
+            $candidate = 'AAAA';
+        }
+    }
 
-$errors=0;
+    $guard = 0;
+    while ($guard < 5000) {
+        $candEsc = mysqli_real_escape_string($con, $candidate);
+        $chk = mysqli_query($con, "SELECT 1 FROM phppos_items WHERE item_number='$candEsc' LIMIT 1");
+        if (!$chk || mysqli_num_rows($chk) == 0) {
+            return $candidate;
+        }
+        // Jump to max 4-letter code if preferred collided with an older/lower code
+        if ($guard === 0) {
+            $resf = mysqli_query($con, "SELECT item_number FROM phppos_items WHERE item_number REGEXP '^[A-Z]{4}$' ORDER BY item_number DESC LIMIT 1");
+            if ($resf && mysqli_num_rows($resf) > 0) {
+                $rowf = mysqli_fetch_row($resf);
+                $candidate = incrementItemCodeServer($rowf[0]);
+                $guard++;
+                continue;
+            }
+        }
+        $candidate = incrementItemCodeServer($candidate);
+        $guard++;
+    }
+    return $candidate;
+}
 
-$begin=mysqli_query($con,"BEGIN;");
+$bill_id = mysqli_real_escape_string($con, trim($_POST['bill_id']));
+$bill_date = mysqli_real_escape_string($con, trim($_POST['bill_date']));
+$supp_id = mysqli_real_escape_string($con, trim($_POST['supp_id']));
 
-$qrypur=mysqli_query($con,"INSERT INTO `phppos_purchase`(`pur_id`, `bill_id`, `supp_id`, `date`, `totalqty`, `totalamt`, `outstanding`, `discount`, `payamt`, `dis_type`) VALUES ('','$bill_id','$supp_id',STR_TO_DATE('".$bill_date."','%d/%m/%Y'),'$totalqty','$totalamt','$payamt','$discount','$payamt','$distype')");
+$myitemid = $_POST['myitemid']; // name of item
+$item_cat = $_POST['item_cat'];
+$item_no = $_POST['item_no'];
+$cprice = $_POST['cprice'];
+$uprice = $_POST['uprice'];
+$qty = $_POST['qty'];
+$totalqty = (float)$_POST['totalqty'];
+$totalamt = (float)$_POST['totalamt'];
+$payamt = (float)$_POST['payamt'];
+$distype = mysqli_real_escape_string($con, trim($_POST['distype']));
+$discount = (float)$_POST['per'];
 
-if($qrypur)
- {
-$pur_id=mysqli_insert_id($con);
- for($i=0;$i<count($myitemid);$i++)
-   {  
-         $res=mysqli_query($con,"select * from phppos_items where name='".$myitemid[$i]."' ");
-         $row = mysqli_fetch_array($res); 
-         
-    if(mysqli_num_rows($res)>0)
-    {
-        
-        $orgqt=$row["quantity"];
-        
-        $newqtry=$qty[$i]+$orgqt;
+$errors = 0;
+$errorMsg = '';
 
+mysqli_query($con, "BEGIN;");
 
+$qrypur = mysqli_query($con, "INSERT INTO `phppos_purchase`(`bill_id`, `supp_id`, `date`, `totalqty`, `totalamt`, `outstanding`, `discount`, `payamt`, `dis_type`) VALUES ('$bill_id','$supp_id',STR_TO_DATE('$bill_date','%d/%m/%Y'),'$totalqty','$totalamt','$payamt','$discount','$payamt','$distype')");
 
-$productsql  = mysqli_query($con,"select * from categories where category='".$item_cat[$i]."'");
-$productsql_result = mysqli_fetch_assoc($productsql);
-$productType= $productsql_result['typ'];
+if ($qrypur) {
+    $pur_id = mysqli_insert_id($con);
+    for ($i = 0; $i < count($myitemid); $i++) {
+        $itemName = trim($myitemid[$i]);
+        if ($itemName === '') {
+            continue;
+        }
+        $itemNameEsc = mysqli_real_escape_string($con, $itemName);
+        $itemCatEsc = mysqli_real_escape_string($con, trim($item_cat[$i]));
+        $itemNoRaw = trim($item_no[$i]);
+        $cpriceVal = (float)$cprice[$i];
+        $upriceVal = (float)$uprice[$i];
+        $qtyVal = (float)$qty[$i];
 
+        $res = mysqli_query($con, "SELECT * FROM phppos_items WHERE name='$itemNameEsc' LIMIT 1");
+        $productsql = mysqli_query($con, "SELECT typ FROM categories WHERE category='$itemCatEsc' LIMIT 1");
+        $productsql_result = $productsql ? mysqli_fetch_assoc($productsql) : null;
+        $productType = $productsql_result ? mysqli_real_escape_string($con, $productsql_result['typ']) : '';
 
-$str="update phppos_items set category='".$item_cat[$i]."',supplier_id='".$supp_id."' ,description='".$bill_date."', cost_price='".$cprice[$i]."',unit_price='".$uprice[$i]."',quantity='".$newqtry."' ,category_type='".$productType."' where item_number='".$item_no[$i]."'";
+        if ($res && mysqli_num_rows($res) > 0) {
+            $row = mysqli_fetch_array($res);
+            $orgqt = (float)$row["quantity"];
+            $newqtry = $qtyVal + $orgqt;
+            $myautoid = (int)$row["item_id"];
 
-   $myautoid=$row["item_id"];
-   $qryitm=mysqli_query($con,$str);
-   	if(!$qryitm)
-   	{
-	$errors++;
-   	}
-   
-   echo mysqli_error($con);
-   
-    }else{
+            $str = "UPDATE phppos_items SET category='$itemCatEsc', supplier_id='$supp_id', description='$bill_date', cost_price='$cpriceVal', unit_price='$upriceVal', quantity='$newqtry', category_type='$productType', is_deleted=0, deleted_at=NULL WHERE item_id='$myautoid'";
+            $qryitm = mysqli_query($con, $str);
+            if (!$qryitm) {
+                $errors++;
+                $errorMsg .= mysqli_error($con) . "<br>";
+            }
+        } else {
+            $itemNumber = getNextFreeItemNumber($con, $itemNoRaw);
+            $itemNumberEsc = mysqli_real_escape_string($con, $itemNumber);
 
+            $qryitm = mysqli_query($con, "INSERT INTO `phppos_items`(`name`, `category`, `supplier_id`, `item_number`, `description`, `cost_price`, `unit_price`, `quantity`, `category_type`) VALUES ('$itemNameEsc','$itemCatEsc', '$supp_id','$itemNumberEsc','$bill_date', '$cpriceVal', '$upriceVal', '$qtyVal','$productType')");
+            if (!$qryitm) {
+                $errors++;
+                $errorMsg .= mysqli_error($con) . "<br>";
+            }
+            $myautoid = mysqli_insert_id($con);
+        }
 
+        // -----------Insert data phppos_purchase_details table-----------------
+        $det = mysqli_query($con, "INSERT INTO `phppos_purchase_details`(`pur_id`, `item_id`, `qty`, `price`) VALUES ('$pur_id', '$myautoid', '$qtyVal', '$cpriceVal')");
+        if (!$det) {
+            $errors++;
+            $errorMsg .= mysqli_error($con) . "<br>";
+        }
+    }
+} else {
+    $errors++;
+    $errorMsg .= mysqli_error($con) . "<br>";
+}
 
-$selectMaxidsql = mysqli_query($con,"select max(item_id) as maxitem_id from phppos_items");
-$selectMaxidResult = mysqli_fetch_assoc($selectMaxidsql);
-$selectMaxid = $selectMaxidResult['maxitem_id'];
+if ($errors == 0) {
+    mysqli_query($con, "COMMIT;");
+    echo "<center>Entries Done Successfully.<br> <<==<a href='purchase_entry.php'>GO BACK <<==</a> <a href='/pos/home_dashboard.php'>HOME <<==</a> </center>";
+} else {
+    mysqli_query($con, "ROLLBACK;");
+    echo "<center style='color:red;'>Error in Inserting: " . $errorMsg . "<br><a href='purchase_entry.php'>GO BACK <<==</a></center>";
+}
 
-$itemNumber = $item_no[$i] ;  
-// $itemNumber = $item_no[$i].'_'. $selectMaxid ;  
-
-
-// echo "INSERT INTO `phppos_items`(`name`, `category`, `supplier_id`, `item_number`, `description`, `cost_price`, `unit_price`, `quantity`) VALUES ('".$myitemid[$i]."','".$item_cat[$i]."', '".$supp_id."','".$itemNumber."' ,'".$bill_date."', '".$cprice[$i]."', '".$uprice[$i]."', '".$qty[$i]."')" ; 
-
-
-
-$productsql  = mysqli_query($con,"select * from categories where category='".$item_cat[$i]."'");
-$productsql_result = mysqli_fetch_assoc($productsql);
-$productType= $productsql_result['typ'];
-
-
-
-   echo $qryitm=mysqli_query($con,"INSERT INTO `phppos_items`(`name`, `category`, `supplier_id`, `item_number`, `description`, `cost_price`, `unit_price`, `quantity`,`category_type`) VALUES ('".$myitemid[$i]."','".$item_cat[$i]."', '".$supp_id."','".$itemNumber."' ,'".$bill_date."', '".$cprice[$i]."', '".$uprice[$i]."', '".$qty[$i]."','".$productType."')");
-  
-   $myautoid=mysqli_insert_id($con);
-  
-   }
-  
-  // -----------Insert data phppos_purchase_details table-----------------  
-   $det=mysqli_query($con,"INSERT INTO `phppos_purchase_details`(`id`, `pur_id`, `item_id`, `qty`, `price`) VALUES ('','$pur_id', '".$myautoid."', '$qty[$i]', '$cprice[$i]')");			
-	
-	if(!$qryitm || !$det)
-	$errors++;
-  }
-  
- }
- else
- $errors++;
-	if($errors==0)
-	{
-	
-	mysqli_query($con,"COMMIT;");
-	echo " <center>Entries Done Successfully.<br> <<==<a href='purchase_entrytest.php'>GO BACK <<==</a> <a href='/pos/home_dashboard.php'>HOME <<==</a> <a href=''>BACK PURCHASE</a> </center>";
-	if(!$det){
-		$err=mysqli_error($con);
-		//header('Location:addlead.php?err='.$err);
-		}		
-	
-		}else{
-			mysqli_query($con,"ROLLBACK;");
-// 			echo "Error in Insering  ".mysqli_error($con)."<a href='purchase_entrytest.php'>GO BACK <<==</a>";
-			}
-	
-CloseCon($con);	
-	
+CloseCon($con);
 ?>
