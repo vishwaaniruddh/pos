@@ -50,16 +50,38 @@ mysqli_query($con, "CREATE TABLE IF NOT EXISTS stock_scan_sheet_items (
     scanned_qty INT DEFAULT 1,
     sort_order INT DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_sheet_sort (sheet_id, sort_order, id),
     FOREIGN KEY (sheet_id) REFERENCES stock_scan_sheets(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8");
+
+function recalcScanSheetTotals(mysqli $con, int $sheetId): void {
+    $totStmt = mysqli_prepare($con, "SELECT COUNT(*) AS cnt, COALESCE(SUM(available_qty), 0) AS sys_qty, COALESCE(SUM(scanned_qty), 0) AS scan_qty FROM stock_scan_sheet_items WHERE sheet_id = ?");
+    if (!$totStmt) return;
+    mysqli_stmt_bind_param($totStmt, "i", $sheetId);
+    mysqli_stmt_execute($totStmt);
+    $res = mysqli_stmt_get_result($totStmt);
+    $row = $res ? mysqli_fetch_assoc($res) : null;
+    mysqli_stmt_close($totStmt);
+
+    $cnt = intval($row['cnt'] ?? 0);
+    $sysQty = floatval($row['sys_qty'] ?? 0);
+    $scanQty = intval($row['scan_qty'] ?? 0);
+
+    $upd = mysqli_prepare($con, "UPDATE stock_scan_sheets SET total_items = ?, total_system_qty = ?, total_scanned_qty = ?, updated_at = NOW() WHERE id = ?");
+    if ($upd) {
+        mysqli_stmt_bind_param($upd, "idii", $cnt, $sysQty, $scanQty, $sheetId);
+        mysqli_stmt_execute($upd);
+        mysqli_stmt_close($upd);
+    }
+}
 
 // Handle AJAX requests
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     if (ob_get_length()) ob_clean(); // Purge any HTML output emitted by db_connection.php or headers
-    header('Content-Type: application/json');
+    header('Content-Type: application/json; charset=utf-8');
     $action = $_POST['action'];
 
-    // Fetch Item by item_number or barcode name from database phppos_items
+    // Fetch Item by item_number first (const index), fallback to name (ref index)
     if ($action === 'get_item') {
         $item_number = trim($_POST['item_number'] ?? '');
         if ($item_number === '') {
@@ -67,69 +89,177 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             exit;
         }
 
-        $stmt = mysqli_prepare($con, "SELECT item_number, name, category, unit_price, quantity FROM phppos_items WHERE item_number = ? OR name = ? LIMIT 1");
+        $row = null;
+        $stmt = mysqli_prepare($con, "SELECT item_number, name, category, unit_price, quantity FROM phppos_items WHERE item_number = ? LIMIT 1");
         if ($stmt) {
-            mysqli_stmt_bind_param($stmt, "ss", $item_number, $item_number);
+            mysqli_stmt_bind_param($stmt, "s", $item_number);
             mysqli_stmt_execute($stmt);
             $res = mysqli_stmt_get_result($stmt);
-            if ($row = mysqli_fetch_assoc($res)) {
-                echo json_encode(['status' => 'success', 'data' => $row]);
-            } else {
-                echo json_encode(['status' => 'error', 'message' => "Item with item_number/barcode '$item_number' not found in database!"]);
-            }
+            $row = $res ? mysqli_fetch_assoc($res) : null;
             mysqli_stmt_close($stmt);
+        }
+
+        if (!$row) {
+            $stmt2 = mysqli_prepare($con, "SELECT item_number, name, category, unit_price, quantity FROM phppos_items WHERE name = ? LIMIT 1");
+            if ($stmt2) {
+                mysqli_stmt_bind_param($stmt2, "s", $item_number);
+                mysqli_stmt_execute($stmt2);
+                $res2 = mysqli_stmt_get_result($stmt2);
+                $row = $res2 ? mysqli_fetch_assoc($res2) : null;
+                mysqli_stmt_close($stmt2);
+            }
+        }
+
+        if ($row) {
+            echo json_encode(['status' => 'success', 'data' => $row]);
         } else {
-            echo json_encode(['status' => 'error', 'message' => 'Database query failed: ' . mysqli_error($con)]);
+            echo json_encode(['status' => 'error', 'message' => "Item with item_number/barcode '$item_number' not found in database!"]);
         }
         exit;
     }
 
-    // Save entire sheet (auto-save)
-    if ($action === 'save_sheet') {
+    // Fast incremental single-item insert or qty update (avoids rewriting all 761+ rows per scan!)
+    if ($action === 'upsert_item') {
         $sheet_id = intval($_POST['sheet_id'] ?? 0);
-        $items_json = $_POST['items'] ?? '[]';
-        $items = json_decode($items_json, true);
+        $db_id = intval($_POST['db_id'] ?? 0);
+        $iNum = (string)($_POST['item_number'] ?? '');
+        $iName = (string)($_POST['name'] ?? '');
+        $iCat = (string)($_POST['category'] ?? '');
+        $iPrice = floatval($_POST['unit_price'] ?? 0);
+        $iAvail = floatval($_POST['available_qty'] ?? 0);
+        $iScanned = max(0, intval($_POST['scanned_qty'] ?? 1));
+        $iSort = intval($_POST['sort_order'] ?? 0);
 
         if ($sheet_id <= 0) {
             echo json_encode(['status' => 'error', 'message' => 'Invalid sheet ID']);
             exit;
         }
 
-        // Delete existing items for this sheet
-        $stmt = mysqli_prepare($con, "DELETE FROM stock_scan_sheet_items WHERE sheet_id = ?");
-        mysqli_stmt_bind_param($stmt, "i", $sheet_id);
-        mysqli_stmt_execute($stmt);
-        mysqli_stmt_close($stmt);
-
-        // Insert all current items
-        $totalSystemQty = 0;
-        $totalScannedQty = 0;
-        if (is_array($items) && count($items) > 0) {
-            $stmt = mysqli_prepare($con, "INSERT INTO stock_scan_sheet_items (sheet_id, item_number, name, category, unit_price, available_qty, scanned_qty, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-            foreach ($items as $idx => $item) {
-                $iNum = $item['item_number'] ?? '';
-                $iName = $item['name'] ?? '';
-                $iCat = $item['category'] ?? '';
-                $iPrice = floatval($item['unit_price'] ?? 0);
-                $iAvail = floatval($item['available_qty'] ?? 0);
-                $iScanned = intval($item['scanned_qty'] ?? 0);
-                $iSort = $idx;
-                mysqli_stmt_bind_param($stmt, "isssddii", $sheet_id, $iNum, $iName, $iCat, $iPrice, $iAvail, $iScanned, $iSort);
-                mysqli_stmt_execute($stmt);
-                $totalSystemQty += $iAvail;
-                $totalScannedQty += $iScanned;
+        $updated = false;
+        if ($db_id > 0) {
+            $chk = mysqli_prepare($con, "SELECT id FROM stock_scan_sheet_items WHERE id = ? AND sheet_id = ? LIMIT 1");
+            if ($chk) {
+                mysqli_stmt_bind_param($chk, "ii", $db_id, $sheet_id);
+                mysqli_stmt_execute($chk);
+                $rChk = mysqli_stmt_get_result($chk);
+                $exists = ($rChk && mysqli_num_rows($rChk) > 0);
+                mysqli_stmt_close($chk);
+                if ($exists) {
+                    $upd = mysqli_prepare($con, "UPDATE stock_scan_sheet_items SET scanned_qty = ? WHERE id = ? AND sheet_id = ?");
+                    mysqli_stmt_bind_param($upd, "iii", $iScanned, $db_id, $sheet_id);
+                    mysqli_stmt_execute($upd);
+                    mysqli_stmt_close($upd);
+                    $updated = true;
+                }
             }
-            mysqli_stmt_close($stmt);
         }
 
-        // Update sheet totals
-        $totalItems = is_array($items) ? count($items) : 0;
-        $stmt = mysqli_prepare($con, "UPDATE stock_scan_sheets SET total_items = ?, total_system_qty = ?, total_scanned_qty = ?, updated_at = NOW() WHERE id = ?");
-        mysqli_stmt_bind_param($stmt, "idii", $totalItems, $totalSystemQty, $totalScannedQty, $sheet_id);
-        mysqli_stmt_execute($stmt);
-        mysqli_stmt_close($stmt);
+        if (!$updated) {
+            $ins = mysqli_prepare($con, "INSERT INTO stock_scan_sheet_items (sheet_id, item_number, name, category, unit_price, available_qty, scanned_qty, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+            mysqli_stmt_bind_param($ins, "isssddii", $sheet_id, $iNum, $iName, $iCat, $iPrice, $iAvail, $iScanned, $iSort);
+            if (!mysqli_stmt_execute($ins)) {
+                $err = mysqli_stmt_error($ins);
+                mysqli_stmt_close($ins);
+                echo json_encode(['status' => 'error', 'message' => 'Insert failed: ' . $err]);
+                exit;
+            }
+            $db_id = intval(mysqli_insert_id($con));
+            mysqli_stmt_close($ins);
+        }
 
-        echo json_encode(['status' => 'success', 'saved_items' => $totalItems]);
+        recalcScanSheetTotals($con, $sheet_id);
+        echo json_encode(['status' => 'success', 'db_id' => $db_id]);
+        exit;
+    }
+
+    // Fast incremental single-row delete
+    if ($action === 'delete_item') {
+        $sheet_id = intval($_POST['sheet_id'] ?? 0);
+        $db_id = intval($_POST['db_id'] ?? 0);
+        if ($sheet_id <= 0 || $db_id <= 0) {
+            echo json_encode(['status' => 'error', 'message' => 'Invalid parameters']);
+            exit;
+        }
+        $del = mysqli_prepare($con, "DELETE FROM stock_scan_sheet_items WHERE id = ? AND sheet_id = ? LIMIT 1");
+        mysqli_stmt_bind_param($del, "ii", $db_id, $sheet_id);
+        mysqli_stmt_execute($del);
+        mysqli_stmt_close($del);
+        recalcScanSheetTotals($con, $sheet_id);
+        echo json_encode(['status' => 'success']);
+        exit;
+    }
+
+    // Fast clear sheet
+    if ($action === 'clear_sheet') {
+        $sheet_id = intval($_POST['sheet_id'] ?? 0);
+        if ($sheet_id <= 0) {
+            echo json_encode(['status' => 'error', 'message' => 'Invalid sheet ID']);
+            exit;
+        }
+        $del = mysqli_prepare($con, "DELETE FROM stock_scan_sheet_items WHERE sheet_id = ?");
+        mysqli_stmt_bind_param($del, "i", $sheet_id);
+        mysqli_stmt_execute($del);
+        mysqli_stmt_close($del);
+        recalcScanSheetTotals($con, $sheet_id);
+        echo json_encode(['status' => 'success']);
+        exit;
+    }
+
+    // Transactional batch full-sheet save (fallback / recovery)
+    if ($action === 'save_sheet') {
+        $sheet_id = intval($_POST['sheet_id'] ?? 0);
+        $items_json = $_POST['items'] ?? '[]';
+        $items = json_decode($items_json, true);
+
+        if ($sheet_id <= 0 || !is_array($items)) {
+            echo json_encode(['status' => 'error', 'message' => 'Invalid sheet payload']);
+            exit;
+        }
+
+        mysqli_begin_transaction($con);
+        try {
+            $stmtDel = mysqli_prepare($con, "DELETE FROM stock_scan_sheet_items WHERE sheet_id = ?");
+            mysqli_stmt_bind_param($stmtDel, "i", $sheet_id);
+            mysqli_stmt_execute($stmtDel);
+            mysqli_stmt_close($stmtDel);
+
+            $totalSystemQty = 0.0;
+            $totalScannedQty = 0;
+            $chunks = array_chunk($items, 250, true);
+            foreach ($chunks as $chunk) {
+                $tuples = [];
+                foreach ($chunk as $idx => $item) {
+                    $iNum = mysqli_real_escape_string($con, (string)($item['item_number'] ?? ''));
+                    $iName = mysqli_real_escape_string($con, (string)($item['name'] ?? ''));
+                    $iCat = mysqli_real_escape_string($con, (string)($item['category'] ?? ''));
+                    $iPrice = floatval($item['unit_price'] ?? 0);
+                    $iAvail = floatval($item['available_qty'] ?? 0);
+                    $iScanned = intval($item['scanned_qty'] ?? 0);
+                    $iSort = intval($idx);
+                    $tuples[] = "($sheet_id, '$iNum', '$iName', '$iCat', $iPrice, $iAvail, $iScanned, $iSort)";
+                    $totalSystemQty += $iAvail;
+                    $totalScannedQty += $iScanned;
+                }
+                if (!empty($tuples)) {
+                    $sql = "INSERT INTO stock_scan_sheet_items (sheet_id, item_number, name, category, unit_price, available_qty, scanned_qty, sort_order) VALUES " . implode(',', $tuples);
+                    if (!mysqli_query($con, $sql)) {
+                        throw new Exception(mysqli_error($con));
+                    }
+                }
+            }
+
+            $totalItems = count($items);
+            $stmtUpd = mysqli_prepare($con, "UPDATE stock_scan_sheets SET total_items = ?, total_system_qty = ?, total_scanned_qty = ?, updated_at = NOW() WHERE id = ?");
+            mysqli_stmt_bind_param($stmtUpd, "idii", $totalItems, $totalSystemQty, $totalScannedQty, $sheet_id);
+            mysqli_stmt_execute($stmtUpd);
+            mysqli_stmt_close($stmtUpd);
+
+            mysqli_commit($con);
+            echo json_encode(['status' => 'success', 'saved_items' => $totalItems]);
+        } catch (Throwable $e) {
+            mysqli_rollback($con);
+            echo json_encode(['status' => 'error', 'message' => $e->getMessage()]);
+        }
         exit;
     }
 
@@ -141,7 +271,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             exit;
         }
 
-        // Get sheet metadata
         $stmt = mysqli_prepare($con, "SELECT * FROM stock_scan_sheets WHERE id = ?");
         mysqli_stmt_bind_param($stmt, "i", $sheet_id);
         mysqli_stmt_execute($stmt);
@@ -154,8 +283,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             exit;
         }
 
-        // Get sheet items
-        $stmt = mysqli_prepare($con, "SELECT * FROM stock_scan_sheet_items WHERE sheet_id = ? ORDER BY sort_order ASC");
+        $stmt = mysqli_prepare($con, "SELECT id, item_number, name, category, unit_price, available_qty, scanned_qty, sort_order FROM stock_scan_sheet_items WHERE sheet_id = ? ORDER BY sort_order ASC, id ASC");
         mysqli_stmt_bind_param($stmt, "i", $sheet_id);
         mysqli_stmt_execute($stmt);
         $res = mysqli_stmt_get_result($stmt);
@@ -226,6 +354,20 @@ if ($sheet_id === 0) {
     header("Location: stock_scan.php?sheet_id=" . $sheet_id);
     exit;
 }
+
+// Preload sheet items inline during SSR to avoid extra AJAX round-trip on load
+$preloaded_items = [];
+$stmtPre = mysqli_prepare($con, "SELECT id, item_number, name, category, unit_price, available_qty, scanned_qty, sort_order FROM stock_scan_sheet_items WHERE sheet_id = ? ORDER BY sort_order ASC, id ASC");
+if ($stmtPre) {
+    mysqli_stmt_bind_param($stmtPre, "i", $sheet_id);
+    mysqli_stmt_execute($stmtPre);
+    $resPre = mysqli_stmt_get_result($stmtPre);
+    while ($rPre = mysqli_fetch_assoc($resPre)) {
+        $preloaded_items[] = $rPre;
+    }
+    mysqli_stmt_close($stmtPre);
+}
+$preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -239,8 +381,8 @@ if ($sheet_id === 0) {
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 
-    <!-- SheetJS for Excel Export -->
-    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+    <!-- SheetJS for Excel Export (deferred so it never blocks first paint) -->
+    <script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 
     <style>
         :root {
@@ -455,8 +597,12 @@ if ($sheet_id === 0) {
             border-collapse: separate;
             border-spacing: 0;
             width: 100%;
+            table-layout: fixed;
             font-size: 13px;
             font-family: 'Inter', sans-serif;
+        }
+        table.sheet-grid tbody tr {
+            contain: style;
         }
 
         /* Excel Header Styling */
@@ -822,6 +968,17 @@ if ($sheet_id === 0) {
     <!-- Spreadsheet Data Container -->
     <div class="sheet-container">
         <table class="sheet-grid" id="stockTable">
+            <colgroup>
+                <col style="width: 50px;">
+                <col style="width: 17%;">
+                <col style="width: 10%;">
+                <col style="width: 16%;">
+                <col style="width: 11%;">
+                <col style="width: 11%;">
+                <col style="width: 12%;">
+                <col style="width: 12%;">
+                <col style="width: 60px;">
+            </colgroup>
             <thead>
                 <!-- Row 1: Excel Column Letters -->
                 <tr class="col-letter-row">
@@ -887,28 +1044,52 @@ if ($sheet_id === 0) {
 
     <script>
         const currentSheetId = <?php echo $sheet_id; ?>;
+        const PRELOADED_ITEMS = <?php echo $preloaded_items_json ?: '[]'; ?>;
+
         let rowCounter = 0;
-        let scannedMap = {}; // Map of clean item_number/sku -> rowId
-        let autoSaveTimer = null;
-        let isSaving = false;
+        let rowsList = [];             // Ordered array of row state objects
+        const rowById = new Map();     // rid -> rowObj
+        let scannedMap = Object.create(null); // clean lowercase sku/barcode -> rid
+
+        let filterTimer = null;
+        let renderToken = 0;
         let isLoadingSheet = false;
 
-        // Audio Context for Beep Feedback
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        // Serialized incremental persistence state
+        const pendingUpserts = new Set(); // Set<rid>
+        const pendingDeletes = [];        // Array<dbId>
+        let pendingClear = false;
+        let syncTimer = null;
+        let syncInFlight = false;
+        let syncWaiters = [];
+
+        // Cached stat DOM elements
+        let elStatTotal, elStatSys, elStatScanned, elStatDiff, elTbody, elBarcodeInput, elSearchInput;
+
+        // Lazy-init AudioContext on first user beep (avoids idle overhead)
+        let audioCtx = null;
+        function getAudioCtx() {
+            if (!audioCtx && (window.AudioContext || window.webkitAudioContext)) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            return audioCtx;
+        }
 
         function playBeep(freq = 880, type = 'sine', duration = 0.08) {
             try {
-                if (audioCtx.state === 'suspended') audioCtx.resume();
-                const osc = audioCtx.createOscillator();
-                const gain = audioCtx.createGain();
+                const ctx = getAudioCtx();
+                if (!ctx) return;
+                if (ctx.state === 'suspended') ctx.resume();
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
                 osc.type = type;
-                osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
-                gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
-                gain.gain.exponentialRampToValueAtTime(0.00001, audioCtx.currentTime + duration);
+                osc.frequency.setValueAtTime(freq, ctx.currentTime);
+                gain.gain.setValueAtTime(0.15, ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.00001, ctx.currentTime + duration);
                 osc.connect(gain);
-                gain.connect(audioCtx.destination);
+                gain.connect(ctx.destination);
                 osc.start();
-                osc.stop(audioCtx.currentTime + duration);
+                osc.stop(ctx.currentTime + duration);
             } catch (e) {}
         }
 
@@ -921,18 +1102,32 @@ if ($sheet_id === 0) {
         document.addEventListener('keydown', function (e) {
             if (e.ctrlKey && (e.key === 'b' || e.key === 'B')) {
                 e.preventDefault();
-                const scannerInput = document.getElementById('barcode_input');
-                scannerInput.focus();
-                scannerInput.select();
+                if (elBarcodeInput) {
+                    elBarcodeInput.focus();
+                    elBarcodeInput.select();
+                }
+            }
+        });
+
+        // Warn only if background save queue has pending work
+        window.addEventListener('beforeunload', function (e) {
+            if (syncInFlight || pendingUpserts.size > 0 || pendingDeletes.length > 0 || pendingClear) {
+                e.preventDefault();
+                e.returnValue = '';
             }
         });
 
         document.addEventListener('DOMContentLoaded', function () {
-            const scannerInput = document.getElementById('barcode_input');
-            const searchInput = document.getElementById('search_input');
+            elStatTotal = document.getElementById('stat_total_items');
+            elStatSys = document.getElementById('stat_system_qty');
+            elStatScanned = document.getElementById('stat_scanned_qty');
+            elStatDiff = document.getElementById('stat_diff_qty');
+            elTbody = document.getElementById('tableBody');
+            elBarcodeInput = document.getElementById('barcode_input');
+            elSearchInput = document.getElementById('search_input');
 
             // Barcode Machine Reader Handler
-            scannerInput.addEventListener('keydown', function (e) {
+            elBarcodeInput.addEventListener('keydown', function (e) {
                 if (e.key === 'Enter') {
                     e.preventDefault();
                     const code = this.value.trim();
@@ -943,81 +1138,211 @@ if ($sheet_id === 0) {
                 }
             });
 
-            // Live Search filter
-            searchInput.addEventListener('input', function () {
-                applyAllFilters();
-            });
-
-            // Column-wise filter inputs
+            // Debounced live Search & Column filter listeners (prevents keystroke stutter on large sheets)
+            elSearchInput.addEventListener('input', scheduleFilter);
             document.querySelectorAll('.col-filter-input').forEach(input => {
-                input.addEventListener('input', function () {
-                    applyAllFilters();
-                });
+                input.addEventListener('input', scheduleFilter);
             });
 
-            // Load saved sheet data
-            if (currentSheetId > 0) {
-                loadSheetFromServer();
+            // Single delegated event handlers for the entire table body (replaces 1,500+ inline handlers)
+            elTbody.addEventListener('focusin', function (e) {
+                if (e.target && e.target.classList.contains('scanned-input')) {
+                    e.target.select();
+                }
+            });
+
+            elTbody.addEventListener('change', function (e) {
+                if (e.target && e.target.classList.contains('scanned-input')) {
+                    const tr = e.target.closest('tr');
+                    const rid = tr ? parseInt(tr.dataset.rid || '0', 10) : 0;
+                    if (rid > 0) updateRowScanned(rid, e.target.value);
+                }
+            });
+
+            elTbody.addEventListener('click', function (e) {
+                const delBtn = e.target ? e.target.closest('.btn-delete') : null;
+                if (delBtn) {
+                    const tr = delBtn.closest('tr');
+                    const rid = tr ? parseInt(tr.dataset.rid || '0', 10) : 0;
+                    if (rid > 0) deleteRow(rid);
+                }
+            });
+
+            // Render SSR preloaded items cleanly without blocking the UI thread
+            if (Array.isArray(PRELOADED_ITEMS) && PRELOADED_ITEMS.length > 0) {
+                renderBulkItemsNonBlocking(PRELOADED_ITEMS);
+                updateSaveStatus('saved');
+            } else if (currentSheetId > 0) {
+                updateSaveStatus('saved');
             }
         });
+
+        function renderDiffHtml(diff) {
+            const num = parseFloat(diff.toFixed(2));
+            if (num === 0) return '<span style="color: #059669; font-weight: 600;">0</span>';
+            if (num > 0) return `<span style="color: #d97706; font-weight: 600;">+${num}</span>`;
+            return `<span style="color: #dc2626; font-weight: 600;">${num}</span>`;
+        }
+
+        function createRowState(item, initialScanned, dbId = 0) {
+            rowCounter++;
+            const rid = rowCounter;
+            const sku = String(item.name || '');
+            const itemNumber = String(item.item_number || '');
+            const category = String(item.category || '');
+            const unitPriceNum = parseFloat(item.unit_price || 0) || 0;
+            const priceStr = unitPriceNum.toFixed(2);
+            const availQty = parseFloat(item.quantity !== undefined ? item.quantity : (item.available_qty || 0)) || 0;
+            const scannedQty = Math.max(0, parseInt(initialScanned, 10) || 0);
+            const diffQty = parseFloat((availQty - scannedQty).toFixed(2));
+
+            const skuL = sku.toLowerCase();
+            const barcodeL = itemNumber.toLowerCase();
+            const catL = category.toLowerCase();
+
+            if (skuL) scannedMap[skuL] = rid;
+            if (barcodeL) scannedMap[barcodeL] = rid;
+
+            const rowObj = {
+                rid,
+                dbId: parseInt(dbId, 10) || 0,
+                sku,
+                itemNumber,
+                category,
+                unitPriceNum,
+                priceStr,
+                availQty,
+                availStr: String(availQty),
+                scannedQty,
+                diffQty,
+                _skuL: skuL,
+                _barcodeL: barcodeL,
+                _catL: catL,
+                _priceL: priceStr.toLowerCase(),
+                _availL: String(availQty).toLowerCase(),
+                _scannedL: String(scannedQty),
+                _diffL: (diffQty > 0 ? '+' : '') + String(diffQty),
+                _hidden: false,
+                trEl: null
+            };
+            rowById.set(rid, rowObj);
+            rowsList.push(rowObj);
+            return rowObj;
+        }
+
+        function buildRowTr(rowObj, visualIdx) {
+            const tr = document.createElement('tr');
+            tr.id = 'row_' + rowObj.rid;
+            tr.dataset.rid = String(rowObj.rid);
+            if (rowObj._hidden) tr.style.display = 'none';
+
+            tr.innerHTML =
+                `<td class="cell-row-no">${visualIdx}</td>` +
+                `<td class="mono" style="font-weight: 600; color: #0969da;" title="${escapeHtml(rowObj.sku)}">${escapeHtml(rowObj.sku)}</td>` +
+                `<td class="mono" style="font-weight: 600;" title="${escapeHtml(rowObj.itemNumber)}">${escapeHtml(rowObj.itemNumber)}</td>` +
+                `<td title="${escapeHtml(rowObj.category)}">${escapeHtml(rowObj.category)}</td>` +
+                `<td class="mono" style="text-align: right;">${rowObj.priceStr}</td>` +
+                `<td class="mono col-qty" style="text-align: right; font-weight: 600;">${rowObj.availQty}</td>` +
+                `<td class="mono" style="text-align: center;"><input type="number" class="scanned-input" value="${rowObj.scannedQty}" min="0"></td>` +
+                `<td class="mono col-diff" style="text-align: right; font-weight: 600;">${renderDiffHtml(rowObj.diffQty)}</td>` +
+                `<td class="btn-action" style="text-align: center;"><button type="button" class="btn-delete" title="Delete row"><i class="fa-solid fa-trash-can"></i></button></td>`;
+
+            rowObj.trEl = tr;
+            return tr;
+        }
+
+        // Progressive non-blocking chunk renderer using DocumentFragment + rAF
+        function renderBulkItemsNonBlocking(items) {
+            const token = ++renderToken;
+            isLoadingSheet = true;
+
+            rowsList = [];
+            rowById.clear();
+            scannedMap = Object.create(null);
+            rowCounter = 0;
+
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                createRowState({
+                    name: it.name || '',
+                    item_number: it.item_number || '',
+                    category: it.category || '',
+                    unit_price: it.unit_price || 0,
+                    quantity: it.available_qty !== undefined ? it.available_qty : (it.quantity || 0)
+                }, it.scanned_qty !== undefined ? it.scanned_qty : 1, it.id || 0);
+            }
+
+            // Compute and display totals immediately from in-memory array (< 0.2ms)
+            calculateTotals();
+
+            elTbody.innerHTML = '';
+            const FIRST_CHUNK = 120;
+            const NEXT_CHUNK = 250;
+            let cursor = 0;
+
+            function appendBatch(limit) {
+                if (token !== renderToken) return;
+                const end = Math.min(cursor + limit, rowsList.length);
+                const frag = document.createDocumentFragment();
+                for (; cursor < end; cursor++) {
+                    frag.appendChild(buildRowTr(rowsList[cursor], cursor + 1));
+                }
+                elTbody.appendChild(frag);
+
+                if (cursor < rowsList.length) {
+                    requestAnimationFrame(() => appendBatch(NEXT_CHUNK));
+                } else {
+                    isLoadingSheet = false;
+                }
+            }
+
+            appendBatch(FIRST_CHUNK);
+            if (cursor >= rowsList.length) {
+                isLoadingSheet = false;
+            }
+        }
 
         // Handle item_number scan / input
         function handleItemNumberInput(code) {
             const cleanCode = code.toLowerCase();
 
-            // 1. Check if item is already present in table
-            if (scannedMap[cleanCode]) {
-                const rowId = scannedMap[cleanCode];
-                incrementScan(rowId);
-                const row = document.getElementById(`row_${rowId}`);
-                if (row) {
-                    playBeep(880, 'sine', 0.1);
-                    row.classList.remove('row-just-scanned');
-                    void row.offsetWidth;
-                    row.classList.add('row-just-scanned');
-                    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    showToast(`Scanned again: <strong>${row.cells[1].innerText}</strong> (Item #${row.cells[2].innerText})`, 'success');
+            // 1. Check if item is already present in sheet (O(1) hash lookup)
+            const existingRid = scannedMap[cleanCode];
+            if (existingRid && rowById.has(existingRid)) {
+                const rowObj = rowById.get(existingRid);
+                incrementScan(existingRid);
+                playBeep(880, 'sine', 0.1);
+                if (rowObj.trEl) {
+                    rowObj.trEl.classList.remove('row-just-scanned');
+                    void rowObj.trEl.offsetWidth;
+                    rowObj.trEl.classList.add('row-just-scanned');
+                    rowObj.trEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }
-                document.getElementById('barcode_input').focus();
+                showToast(`Scanned again: <strong>${escapeHtml(rowObj.sku)}</strong> (Item #${escapeHtml(rowObj.itemNumber)})`, 'success');
+                elBarcodeInput.focus();
                 return;
             }
 
-            // 2. Fetch item from database phppos_items via item_number or name
+            // 2. Fetch item from phppos_items
             fetchItemFromDB(code);
         }
 
-        // Fetch item details from phppos_items
         function fetchItemFromDB(itemNumber) {
             const formData = new FormData();
             formData.append('action', 'get_item');
             formData.append('item_number', itemNumber);
 
-            fetch('stock_scan.php', {
-                method: 'POST',
-                body: formData
-            })
+            fetch('stock_scan.php', { method: 'POST', body: formData })
                 .then(res => res.text())
                 .then(text => {
-                    let data;
-                    try {
-                        const jsonStart = text.indexOf('{');
-                        const jsonEnd = text.lastIndexOf('}');
-                        if (jsonStart !== -1 && jsonEnd !== -1) {
-                            data = JSON.parse(text.substring(jsonStart, jsonEnd + 1));
-                        } else {
-                            data = JSON.parse(text);
-                        }
-                    } catch (e) {
-                        throw new Error('Invalid JSON response: ' + text);
-                    }
-
+                    const data = parseSafeJson(text);
                     if (data.status === 'success' && data.data) {
-                        addItemRowToSheet(data.data);
+                        addItemRowToSheet(data.data, 1);
                         playBeep(880, 'sine', 0.1);
-                        showToast(`Loaded: <strong>${data.data.name}</strong> (Available Qty: ${data.data.quantity})`, 'success');
+                        showToast(`Loaded: <strong>${escapeHtml(data.data.name)}</strong> (Available Qty: ${data.data.quantity})`, 'success');
                     } else {
                         playErrorBeep();
-                        showToast(data.message || `item_number '${itemNumber}' not found!`, 'error');
+                        showToast(escapeHtml(data.message || `item_number '${itemNumber}' not found!`), 'error');
                     }
                 })
                 .catch(err => {
@@ -1026,242 +1351,185 @@ if ($sheet_id === 0) {
                     console.error(err);
                 })
                 .finally(() => {
-                    document.getElementById('barcode_input').focus();
+                    elBarcodeInput.focus();
                 });
         }
 
-        // Difference badge renderer
-        function renderDiffBadge(diff) {
-            const num = parseFloat(diff.toFixed(2));
-            if (num === 0) {
-                return `<span style="color: #059669; font-weight: 600;">0</span>`;
-            } else if (num > 0) {
-                return `<span style="color: #d97706; font-weight: 600;">+${num}</span>`;
-            } else {
-                return `<span style="color: #dc2626; font-weight: 600;">${num}</span>`;
-            }
-        }
-
-        // Update row difference cell
-        function updateRowDiff(row) {
-            const availQty = parseFloat(row.getAttribute('data-qty') || '0');
-            const scannedQty = parseInt(row.getAttribute('data-scanned') || '0');
-            const diff = parseFloat((availQty - scannedQty).toFixed(2));
-            const diffCell = row.querySelector('.col-diff');
-            if (diffCell) {
-                diffCell.innerHTML = renderDiffBadge(diff);
-            }
-        }
-
-        // Dynamically append new item row to sheet
+        // Append single newly scanned item to sheet
         function addItemRowToSheet(item, initialScanned = 1) {
             const emptyRow = document.getElementById('emptyRow');
             if (emptyRow) emptyRow.remove();
 
-            rowCounter++;
-            const rowId = rowCounter;
-
-            const sku = item.name || '';
-            const itemNumber = item.item_number || '';
-            const category = item.category || '';
-            const price = parseFloat(item.unit_price || 0).toFixed(2);
-            const availQty = parseFloat(item.quantity !== undefined ? item.quantity : (item.available_qty || 0));
-            const diffQty = parseFloat((availQty - initialScanned).toFixed(2));
-
-            const cleanSku = sku.toLowerCase();
-            const cleanItemNum = itemNumber.toLowerCase();
-
-            // Map identifiers to rowId
-            if (cleanSku) scannedMap[cleanSku] = rowId;
-            if (cleanItemNum) scannedMap[cleanItemNum] = rowId;
-
-            const tr = document.createElement('tr');
-            tr.id = `row_${rowId}`;
-            tr.setAttribute('data-sku', cleanSku);
-            tr.setAttribute('data-barcode', cleanItemNum);
-            tr.setAttribute('data-category', category.toLowerCase());
-            tr.setAttribute('data-qty', availQty);
-            tr.setAttribute('data-scanned', initialScanned);
-
-            tr.innerHTML = `
-                <td class="cell-row-no">${rowId}</td>
-                <td class="mono" style="font-weight: 600; color: #0969da;">${escapeHtml(sku)}</td>
-                <td class="mono" style="font-weight: 600;">${escapeHtml(itemNumber)}</td>
-                <td>${escapeHtml(category)}</td>
-                <td class="mono" style="text-align: right;">${price}</td>
-                <td class="mono col-qty" style="text-align: right; font-weight: 600;">${availQty}</td>
-                <td class="mono" style="text-align: center;">
-                    <input type="number" 
-                           class="scanned-input" 
-                           value="${initialScanned}" 
-                           min="0" 
-                           onchange="updateRowScanned(${rowId}, this.value)"
-                           onfocus="this.select()">
-                </td>
-                <td class="mono col-diff" style="text-align: right; font-weight: 600;">${renderDiffBadge(diffQty)}</td>
-                <td class="btn-action" style="text-align: center;">
-                    <button class="btn-delete" onclick="deleteRow(${rowId})" title="Delete row">
-                        <i class="fa-solid fa-trash-can"></i>
-                    </button>
-                </td>
-            `;
-
-            document.getElementById('tableBody').appendChild(tr);
+            const rowObj = createRowState(item, initialScanned, 0);
+            const tr = buildRowTr(rowObj, rowsList.length);
+            elTbody.appendChild(tr);
 
             tr.classList.add('row-just-scanned');
             tr.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
-            renumberRows();
-            calculateTotals();
-            triggerAutoSave();
-        }
-
-        // Increment scan count (+1)
-        function incrementScan(rowId) {
-            const row = document.getElementById(`row_${rowId}`);
-            if (!row) return;
-
-            let currentScanned = parseInt(row.getAttribute('data-scanned') || '0');
-            currentScanned++;
-            row.setAttribute('data-scanned', currentScanned);
-
-            const input = row.querySelector('.scanned-input');
-            if (input) input.value = currentScanned;
-
-            updateRowDiff(row);
-            calculateTotals();
-            triggerAutoSave();
-        }
-
-        // Manual scan edit
-        function updateRowScanned(rowId, value) {
-            const row = document.getElementById(`row_${rowId}`);
-            if (!row) return;
-
-            let scannedVal = parseInt(value) || 0;
-            if (scannedVal < 0) scannedVal = 0;
-
-            row.setAttribute('data-scanned', scannedVal);
-            updateRowDiff(row);
-            calculateTotals();
-            triggerAutoSave();
-        }
-
-        // Delete Row from Sheet
-        function deleteRow(rowId) {
-            const row = document.getElementById(`row_${rowId}`);
-            if (!row) return;
-
-            const sku = row.getAttribute('data-sku');
-            const barcode = row.getAttribute('data-barcode');
-
-            if (sku) delete scannedMap[sku];
-            if (barcode) delete scannedMap[barcode];
-
-            row.remove();
-
-            renumberRows();
-            calculateTotals();
-
-            showToast('Row removed from sheet', 'success');
-
-            const remaining = document.querySelectorAll('#tableBody tr:not(#emptyRow)');
-            if (remaining.length === 0) {
-                clearSheet(false);
-            } else {
-                triggerAutoSave();
+            // Check against active filters if any are typed
+            if (hasActiveFilters()) {
+                applyRowFilterSingle(rowObj, collectActiveFilters());
             }
 
-            document.getElementById('barcode_input').focus();
+            calculateTotals();
+            queueItemUpsert(rowObj.rid);
         }
 
-        // Renumber Row Indices (1, 2, 3...)
+        function incrementScan(rid) {
+            const rowObj = rowById.get(rid);
+            if (!rowObj) return;
+
+            rowObj.scannedQty++;
+            syncRowComputedFields(rowObj);
+            calculateTotals();
+            queueItemUpsert(rid);
+        }
+
+        function updateRowScanned(rid, value) {
+            const rowObj = rowById.get(rid);
+            if (!rowObj) return;
+
+            let scannedVal = parseInt(value, 10) || 0;
+            if (scannedVal < 0) scannedVal = 0;
+
+            rowObj.scannedQty = scannedVal;
+            syncRowComputedFields(rowObj);
+            calculateTotals();
+            queueItemUpsert(rid);
+        }
+
+        function syncRowComputedFields(rowObj) {
+            rowObj.diffQty = parseFloat((rowObj.availQty - rowObj.scannedQty).toFixed(2));
+            rowObj._scannedL = String(rowObj.scannedQty);
+            rowObj._diffL = (rowObj.diffQty > 0 ? '+' : '') + String(rowObj.diffQty);
+
+            if (rowObj.trEl) {
+                const input = rowObj.trEl.querySelector('.scanned-input');
+                if (input && input.value !== rowObj._scannedL) {
+                    input.value = rowObj._scannedL;
+                }
+                const diffCell = rowObj.trEl.querySelector('.col-diff');
+                if (diffCell) {
+                    diffCell.innerHTML = renderDiffHtml(rowObj.diffQty);
+                }
+            }
+        }
+
+        function deleteRow(rid) {
+            const rowObj = rowById.get(rid);
+            if (!rowObj) return;
+
+            const idx = rowsList.indexOf(rowObj);
+            if (idx !== -1) rowsList.splice(idx, 1);
+
+            if (rowObj._skuL && scannedMap[rowObj._skuL] === rid) delete scannedMap[rowObj._skuL];
+            if (rowObj._barcodeL && scannedMap[rowObj._barcodeL] === rid) delete scannedMap[rowObj._barcodeL];
+            rowById.delete(rid);
+            pendingUpserts.delete(rid);
+
+            if (rowObj.trEl) rowObj.trEl.remove();
+
+            // Update serial numbers only from deleted index onward (fast, avoids touching earlier rows)
+            for (let i = Math.max(0, idx); i < rowsList.length; i++) {
+                const r = rowsList[i];
+                if (r.trEl && r.trEl.cells[0]) {
+                    r.trEl.cells[0].textContent = String(i + 1);
+                }
+            }
+
+            calculateTotals();
+            showToast('Row removed from sheet', 'success');
+
+            if (rowsList.length === 0) {
+                clearSheet(false);
+            } else if (rowObj.dbId > 0) {
+                queueItemDelete(rowObj.dbId);
+            }
+
+            elBarcodeInput.focus();
+        }
+
         function renumberRows() {
-            const rows = document.querySelectorAll('#tableBody tr:not(#emptyRow)');
-            rows.forEach((r, idx) => {
-                const cellNo = r.querySelector('.cell-row-no');
-                if (cellNo) cellNo.innerText = idx + 1;
-            });
+            for (let i = 0; i < rowsList.length; i++) {
+                const r = rowsList[i];
+                if (r.trEl && r.trEl.cells[0]) {
+                    r.trEl.cells[0].textContent = String(i + 1);
+                }
+            }
         }
 
-        // Calculate Sheet Totals
+        // O(N) pure-memory totals (< 0.2ms for 1,000+ rows, zero DOM queries)
         function calculateTotals() {
-            const rows = document.querySelectorAll('#tableBody tr:not(#emptyRow)');
             let totalSystemQty = 0;
             let totalScannedQty = 0;
 
-            rows.forEach(row => {
-                const sysQty = parseFloat(row.getAttribute('data-qty') || '0');
-                const scanQty = parseInt(row.getAttribute('data-scanned') || '0');
-
-                totalSystemQty += sysQty;
-                totalScannedQty += scanQty;
-            });
+            for (let i = 0; i < rowsList.length; i++) {
+                const r = rowsList[i];
+                totalSystemQty += r.availQty;
+                totalScannedQty += r.scannedQty;
+            }
 
             const totalDiff = parseFloat((totalSystemQty - totalScannedQty).toFixed(2));
+            if (elStatTotal) elStatTotal.textContent = String(rowsList.length);
+            if (elStatSys) elStatSys.textContent = String(parseFloat(totalSystemQty.toFixed(2)));
+            if (elStatScanned) elStatScanned.textContent = String(totalScannedQty);
 
-            document.getElementById('stat_total_items').innerText = rows.length;
-            document.getElementById('stat_system_qty').innerText = totalSystemQty;
-            document.getElementById('stat_scanned_qty').innerText = totalScannedQty;
-            const diffEl = document.getElementById('stat_diff_qty');
-            if (diffEl) {
-                diffEl.innerText = (totalDiff > 0 ? '+' : '') + totalDiff;
-                if (totalDiff === 0) {
-                    diffEl.style.color = '#059669';
-                } else if (totalDiff > 0) {
-                    diffEl.style.color = '#d97706';
-                } else {
-                    diffEl.style.color = '#dc2626';
-                }
+            if (elStatDiff) {
+                elStatDiff.textContent = (totalDiff > 0 ? '+' : '') + totalDiff;
+                elStatDiff.style.color = totalDiff === 0 ? '#059669' : (totalDiff > 0 ? '#d97706' : '#dc2626');
             }
         }
 
-        // Combined Search + Column Filter
-        function applyAllFilters() {
-            const searchTerm = document.getElementById('search_input').value.toLowerCase().trim();
-
-            // Gather column filter values
-            const colFilters = {};
+        function collectActiveFilters() {
+            const filters = {
+                search: elSearchInput ? elSearchInput.value.toLowerCase().trim() : '',
+                sku: '', barcode: '', category: '', price: '', availqty: '', scannedqty: '', diffqty: ''
+            };
             document.querySelectorAll('.col-filter-input').forEach(input => {
                 const col = input.getAttribute('data-col');
-                const val = input.value.toLowerCase().trim();
-                if (val) colFilters[col] = val;
+                if (col) filters[col] = input.value.toLowerCase().trim();
             });
-
-            const rows = document.querySelectorAll('#tableBody tr:not(#emptyRow)');
-
-            rows.forEach(row => {
-                const sku = (row.getAttribute('data-sku') || '');
-                const barcode = (row.getAttribute('data-barcode') || '');
-                const category = (row.getAttribute('data-category') || '');
-                const price = (row.cells[4] ? row.cells[4].innerText.trim().toLowerCase() : '');
-                const availQty = (row.cells[5] ? row.cells[5].innerText.trim().toLowerCase() : '');
-                const scannedInput = row.querySelector('.scanned-input');
-                const scannedQty = scannedInput ? scannedInput.value.trim().toLowerCase() : '';
-                const diffCell = row.querySelector('.col-diff');
-                const diffQty = diffCell ? diffCell.innerText.trim().toLowerCase() : '';
-
-                // Global search check
-                let matchesGlobal = true;
-                if (searchTerm) {
-                    matchesGlobal = sku.includes(searchTerm) || barcode.includes(searchTerm) || category.includes(searchTerm);
-                }
-
-                // Column filter checks (AND logic — all active filters must match)
-                let matchesColumns = true;
-                if (colFilters.sku && !sku.includes(colFilters.sku)) matchesColumns = false;
-                if (colFilters.barcode && !barcode.includes(colFilters.barcode)) matchesColumns = false;
-                if (colFilters.category && !category.includes(colFilters.category)) matchesColumns = false;
-                if (colFilters.price && !price.includes(colFilters.price)) matchesColumns = false;
-                if (colFilters.availqty && !availQty.includes(colFilters.availqty)) matchesColumns = false;
-                if (colFilters.scannedqty && !scannedQty.includes(colFilters.scannedqty)) matchesColumns = false;
-                if (colFilters.diffqty && !diffQty.includes(colFilters.diffqty)) matchesColumns = false;
-
-                row.style.display = (matchesGlobal && matchesColumns) ? '' : 'none';
-            });
+            return filters;
         }
 
-        // Clear all column filters
+        function hasActiveFilters() {
+            const f = collectActiveFilters();
+            return !!(f.search || f.sku || f.barcode || f.category || f.price || f.availqty || f.scannedqty || f.diffqty);
+        }
+
+        function applyRowFilterSingle(r, f) {
+            let show = true;
+            if (f.search) {
+                show = r._skuL.includes(f.search) || r._barcodeL.includes(f.search) || r._catL.includes(f.search);
+            }
+            if (show && f.sku && !r._skuL.includes(f.sku)) show = false;
+            if (show && f.barcode && !r._barcodeL.includes(f.barcode)) show = false;
+            if (show && f.category && !r._catL.includes(f.category)) show = false;
+            if (show && f.price && !r._priceL.includes(f.price)) show = false;
+            if (show && f.availqty && !r._availL.includes(f.availqty)) show = false;
+            if (show && f.scannedqty && !r._scannedL.includes(f.scannedqty)) show = false;
+            if (show && f.diffqty && !r._diffL.includes(f.diffqty)) show = false;
+
+            const shouldHide = !show;
+            if (r._hidden !== shouldHide) {
+                r._hidden = shouldHide;
+                if (r.trEl) r.trEl.style.display = shouldHide ? 'none' : '';
+            }
+        }
+
+        function scheduleFilter() {
+            if (filterTimer) clearTimeout(filterTimer);
+            filterTimer = setTimeout(applyAllFilters, 90);
+        }
+
+        function applyAllFilters() {
+            const f = collectActiveFilters();
+            for (let i = 0; i < rowsList.length; i++) {
+                applyRowFilterSingle(rowsList[i], f);
+            }
+        }
+
         function clearAllColumnFilters() {
             document.querySelectorAll('.col-filter-input').forEach(input => {
                 input.value = '';
@@ -1270,17 +1538,26 @@ if ($sheet_id === 0) {
             showToast('Column filters cleared', 'success');
         }
 
-        // Legacy wrapper for backward compatibility
         function applySearchFilter() {
             applyAllFilters();
         }
 
-        // Clear Sheet
         function clearSheet(confirmReq = true) {
             if (confirmReq && !confirm('Are you sure you want to clear the current scan sheet?')) {
                 return;
             }
-            document.getElementById('tableBody').innerHTML = `
+            renderToken++;
+            isLoadingSheet = false;
+            rowsList = [];
+            rowById.clear();
+            scannedMap = Object.create(null);
+            rowCounter = 0;
+
+            pendingUpserts.clear();
+            pendingDeletes.length = 0;
+            pendingClear = true;
+
+            elTbody.innerHTML = `
                 <tr id="emptyRow">
                     <td colspan="9">
                         <div class="empty-placeholder">
@@ -1293,18 +1570,19 @@ if ($sheet_id === 0) {
                     </td>
                 </tr>
             `;
-            rowCounter = 0;
-            scannedMap = {};
             calculateTotals();
-            triggerAutoSave();
+            scheduleSyncFlush(50);
             showToast('Sheet cleared.', 'success');
         }
 
-        // Export to Excel using SheetJS
+        // Export to Excel using SheetJS (pure-memory read, skips hidden filtered rows)
         function exportToExcel() {
-            const rows = document.querySelectorAll('#stockTable tbody tr:not(#emptyRow)');
-            if (rows.length === 0) {
+            if (rowsList.length === 0) {
                 showToast('No scanned data to export.', 'error');
+                return;
+            }
+            if (typeof XLSX === 'undefined') {
+                showToast('Excel exporter still loading, please retry in a moment.', 'error');
                 return;
             }
 
@@ -1312,57 +1590,38 @@ if ($sheet_id === 0) {
                 ['#', 'SKU / Item Code', 'Barcode #', 'Category', 'Price (₹)', 'Available Qty', 'Scanned Qty', 'Available - Scanned']
             ];
 
-            rows.forEach((row, idx) => {
-                if (row.style.display === 'none') return;
-                const rowNo = idx + 1;
-                const sku = row.cells[1].innerText.trim();
-                const itemNumber = row.cells[2].innerText.trim();
-                const category = row.cells[3].innerText.trim();
-                const price = parseFloat(row.cells[4].innerText.trim() || 0);
-                const availQty = parseFloat(row.cells[5].innerText.trim() || 0);
-
-                const input = row.querySelector('.scanned-input');
-                const scannedQty = input ? parseInt(input.value || 0) : 0;
-                const diffQty = parseFloat((availQty - scannedQty).toFixed(2));
-
-                data.push([rowNo, sku, itemNumber, category, price, availQty, scannedQty, diffQty]);
-            });
+            for (let i = 0; i < rowsList.length; i++) {
+                const r = rowsList[i];
+                if (r._hidden) continue;
+                data.push([i + 1, r.sku, r.itemNumber, r.category, r.unitPriceNum, r.availQty, r.scannedQty, r.diffQty]);
+            }
 
             const ws = XLSX.utils.aoa_to_sheet(data);
             const wb = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(wb, ws, "Stock Audit");
-
             XLSX.writeFile(wb, `Stock_Scan_Audit_${new Date().toISOString().slice(0, 10)}.xlsx`);
             showToast('Excel report downloaded with Scanned Qty!', 'success');
         }
 
-        // Export to CSV
+        // Export to CSV (pure-memory read)
         function exportToCSV() {
-            const rows = document.querySelectorAll('#stockTable tbody tr:not(#emptyRow)');
-            if (rows.length === 0) {
+            if (rowsList.length === 0) {
                 showToast('No scanned data to export.', 'error');
                 return;
             }
 
-            let csvLines = [
+            const csvLines = [
                 '"#","SKU / Item Code","Barcode #","Category","Price (₹)","Available Qty","Scanned Qty","Available - Scanned"'
             ];
 
-            rows.forEach((row, idx) => {
-                if (row.style.display === 'none') return;
-                const rowNo = idx + 1;
-                const sku = row.cells[1].innerText.trim().replace(/"/g, '""');
-                const itemNumber = row.cells[2].innerText.trim().replace(/"/g, '""');
-                const category = row.cells[3].innerText.trim().replace(/"/g, '""');
-                const price = row.cells[4].innerText.trim();
-                const availQty = parseFloat(row.cells[5].innerText.trim() || 0);
-
-                const input = row.querySelector('.scanned-input');
-                const scannedQty = input ? parseInt(input.value || 0) : 0;
-                const diffQty = parseFloat((availQty - scannedQty).toFixed(2));
-
-                csvLines.push(`"${rowNo}","${sku}","${itemNumber}","${category}","${price}","${availQty}","${scannedQty}","${diffQty}"`);
-            });
+            for (let i = 0; i < rowsList.length; i++) {
+                const r = rowsList[i];
+                if (r._hidden) continue;
+                const sku = r.sku.replace(/"/g, '""');
+                const barcode = r.itemNumber.replace(/"/g, '""');
+                const cat = r.category.replace(/"/g, '""');
+                csvLines.push(`"${i + 1}","${sku}","${barcode}","${cat}","${r.priceStr}","${r.availQty}","${r.scannedQty}","${r.diffQty}"`);
+            }
 
             const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
             const link = document.createElement('a');
@@ -1374,7 +1633,6 @@ if ($sheet_id === 0) {
             showToast('CSV report downloaded.', 'success');
         }
 
-        // Toast Helper
         function showToast(message, type = 'success') {
             const container = document.getElementById('toastContainer');
             const toast = document.createElement('div');
@@ -1399,135 +1657,156 @@ if ($sheet_id === 0) {
                 .replace(/'/g, "&#039;");
         }
 
-        // ═══════════════════════════════════════════
-        // SHEET PERSISTENCE (Auto-Save / Load / Rename)
-        // ═══════════════════════════════════════════
-
-        // Debounced auto-save trigger
-        function triggerAutoSave() {
-            if (isLoadingSheet) return; // Don't save while loading
-            if (autoSaveTimer) clearTimeout(autoSaveTimer);
-            updateSaveStatus('saving');
-            autoSaveTimer = setTimeout(() => {
-                saveSheetToServer();
-            }, 800);
+        function parseSafeJson(text) {
+            const jsonStart = text.indexOf('{');
+            const jsonEnd = text.lastIndexOf('}');
+            if (jsonStart !== -1 && jsonEnd !== -1) {
+                return JSON.parse(text.substring(jsonStart, jsonEnd + 1));
+            }
+            return JSON.parse(text);
         }
 
-        // Collect all row data and POST to server
-        function saveSheetToServer() {
-            if (isSaving) return;
-            isSaving = true;
+        // ═══════════════════════════════════════════
+        // FAST INCREMENTAL PERSISTENCE QUEUE
+        // ═══════════════════════════════════════════
 
-            const rows = document.querySelectorAll('#tableBody tr:not(#emptyRow)');
-            const items = [];
+        function queueItemUpsert(rid) {
+            pendingUpserts.add(rid);
+            updateSaveStatus('saving');
+            scheduleSyncFlush(250);
+        }
 
-            rows.forEach((row, idx) => {
-                const scannedInput = row.querySelector('.scanned-input');
-                items.push({
-                    item_number: row.getAttribute('data-barcode') || '',
-                    name: row.getAttribute('data-sku') || '',
-                    category: row.getAttribute('data-category') || '',
-                    unit_price: parseFloat(row.cells[4] ? row.cells[4].innerText.trim() : 0),
-                    available_qty: parseFloat(row.getAttribute('data-qty') || 0),
-                    scanned_qty: scannedInput ? parseInt(scannedInput.value || 0) : 0
-                });
-            });
+        function queueItemDelete(dbId) {
+            pendingDeletes.push(dbId);
+            updateSaveStatus('saving');
+            scheduleSyncFlush(150);
+        }
 
-            const formData = new FormData();
-            formData.append('action', 'save_sheet');
-            formData.append('sheet_id', currentSheetId);
-            formData.append('items', JSON.stringify(items));
+        function scheduleSyncFlush(delayMs = 250) {
+            if (syncTimer) clearTimeout(syncTimer);
+            syncTimer = setTimeout(flushSyncQueue, delayMs);
+        }
 
-            fetch('stock_scan.php?sheet_id=' + currentSheetId, {
-                method: 'POST',
-                body: formData
-            })
-            .then(res => res.text())
-            .then(text => {
-                let data;
-                try {
-                    const jsonStart = text.indexOf('{');
-                    const jsonEnd = text.lastIndexOf('}');
-                    if (jsonStart !== -1 && jsonEnd !== -1) {
-                        data = JSON.parse(text.substring(jsonStart, jsonEnd + 1));
-                    } else {
-                        data = JSON.parse(text);
-                    }
-                } catch (e) {
-                    throw new Error('Invalid JSON: ' + text.substring(0, 200));
+        async function flushSyncQueue() {
+            if (syncInFlight) {
+                scheduleSyncFlush(150);
+                return;
+            }
+            if (!pendingClear && pendingDeletes.length === 0 && pendingUpserts.size === 0) {
+                updateSaveStatus('saved');
+                return;
+            }
+
+            syncInFlight = true;
+            updateSaveStatus('saving');
+
+            try {
+                if (pendingClear) {
+                    pendingClear = false;
+                    const fd = new FormData();
+                    fd.append('action', 'clear_sheet');
+                    fd.append('sheet_id', currentSheetId);
+                    const res = parseSafeJson(await (await fetch('stock_scan.php?sheet_id=' + currentSheetId, { method: 'POST', body: fd })).text());
+                    if (res.status !== 'success') throw new Error(res.message || 'Clear failed');
                 }
 
-                if (data.status === 'success') {
+                while (pendingDeletes.length > 0) {
+                    const dbId = pendingDeletes.shift();
+                    const fd = new FormData();
+                    fd.append('action', 'delete_item');
+                    fd.append('sheet_id', currentSheetId);
+                    fd.append('db_id', dbId);
+                    const res = parseSafeJson(await (await fetch('stock_scan.php?sheet_id=' + currentSheetId, { method: 'POST', body: fd })).text());
+                    if (res.status !== 'success') throw new Error(res.message || 'Delete failed');
+                }
+
+                while (pendingUpserts.size > 0) {
+                    const batchRids = Array.from(pendingUpserts);
+                    pendingUpserts.clear();
+
+                    for (const rid of batchRids) {
+                        const rowObj = rowById.get(rid);
+                        if (!rowObj) continue;
+
+                        const sortOrder = rowsList.indexOf(rowObj);
+                        const fd = new FormData();
+                        fd.append('action', 'upsert_item');
+                        fd.append('sheet_id', currentSheetId);
+                        fd.append('db_id', rowObj.dbId);
+                        fd.append('item_number', rowObj.itemNumber);
+                        fd.append('name', rowObj.sku);
+                        fd.append('category', rowObj.category);
+                        fd.append('unit_price', rowObj.unitPriceNum);
+                        fd.append('available_qty', rowObj.availQty);
+                        fd.append('scanned_qty', rowObj.scannedQty);
+                        fd.append('sort_order', sortOrder >= 0 ? sortOrder : 0);
+
+                        const res = parseSafeJson(await (await fetch('stock_scan.php?sheet_id=' + currentSheetId, { method: 'POST', body: fd })).text());
+                        if (res.status !== 'success') throw new Error(res.message || 'Upsert failed');
+                        if (res.db_id) rowObj.dbId = parseInt(res.db_id, 10) || rowObj.dbId;
+                    }
+                }
+
+                if (!pendingClear && pendingDeletes.length === 0 && pendingUpserts.size === 0) {
                     updateSaveStatus('saved');
                 } else {
-                    updateSaveStatus('error');
-                    console.error('Save failed:', data.message);
+                    scheduleSyncFlush(80);
                 }
-            })
-            .catch(err => {
+            } catch (err) {
+                console.error('Sync error:', err);
                 updateSaveStatus('error');
-                console.error('Auto-save error:', err);
-            })
-            .finally(() => {
-                isSaving = false;
-            });
+            } finally {
+                syncInFlight = false;
+            }
         }
 
-        // Load sheet items from server
+        // Legacy compatibility helper for full transactional batch save
+        function triggerAutoSave() {
+            scheduleSyncFlush(300);
+        }
+
+        function saveSheetToServer() {
+            const items = rowsList.map(r => ({
+                item_number: r.itemNumber,
+                name: r.sku,
+                category: r.category,
+                unit_price: r.unitPriceNum,
+                available_qty: r.availQty,
+                scanned_qty: r.scannedQty
+            }));
+            const fd = new FormData();
+            fd.append('action', 'save_sheet');
+            fd.append('sheet_id', currentSheetId);
+            fd.append('items', JSON.stringify(items));
+
+            updateSaveStatus('saving');
+            fetch('stock_scan.php?sheet_id=' + currentSheetId, { method: 'POST', body: fd })
+                .then(res => res.text())
+                .then(text => {
+                    const data = parseSafeJson(text);
+                    updateSaveStatus(data.status === 'success' ? 'saved' : 'error');
+                })
+                .catch(() => updateSaveStatus('error'));
+        }
+
         function loadSheetFromServer() {
-            isLoadingSheet = true;
-            const formData = new FormData();
-            formData.append('action', 'load_sheet');
-            formData.append('sheet_id', currentSheetId);
+            const fd = new FormData();
+            fd.append('action', 'load_sheet');
+            fd.append('sheet_id', currentSheetId);
 
-            fetch('stock_scan.php?sheet_id=' + currentSheetId, {
-                method: 'POST',
-                body: formData
-            })
-            .then(res => res.text())
-            .then(text => {
-                let data;
-                try {
-                    const jsonStart = text.indexOf('{');
-                    const jsonEnd = text.lastIndexOf('}');
-                    if (jsonStart !== -1 && jsonEnd !== -1) {
-                        data = JSON.parse(text.substring(jsonStart, jsonEnd + 1));
-                    } else {
-                        data = JSON.parse(text);
+            fetch('stock_scan.php?sheet_id=' + currentSheetId, { method: 'POST', body: fd })
+                .then(res => res.text())
+                .then(text => {
+                    const data = parseSafeJson(text);
+                    if (data.status === 'success' && Array.isArray(data.items) && data.items.length > 0) {
+                        renderBulkItemsNonBlocking(data.items);
+                        updateSaveStatus('saved');
                     }
-                } catch (e) {
-                    throw new Error('Invalid JSON: ' + text.substring(0, 200));
-                }
-
-                if (data.status === 'success' && data.items && data.items.length > 0) {
-                    // Remove empty row placeholder
-                    const emptyRow = document.getElementById('emptyRow');
-                    if (emptyRow) emptyRow.remove();
-
-                    // Load each item
-                    data.items.forEach(item => {
-                        const itemData = {
-                            name: item.name || '',
-                            item_number: item.item_number || '',
-                            category: item.category || '',
-                            unit_price: item.unit_price || 0,
-                            quantity: item.available_qty || 0
-                        };
-                        const scannedQty = parseInt(item.scanned_qty || 1);
-                        addItemRowToSheet(itemData, scannedQty);
-                    });
-
-                    updateSaveStatus('saved');
-                }
-            })
-            .catch(err => {
-                console.error('Load error:', err);
-                showToast('Failed to load saved sheet data', 'error');
-            })
-            .finally(() => {
-                isLoadingSheet = false;
-                document.getElementById('barcode_input').focus();
-            });
+                })
+                .catch(err => {
+                    console.error('Load error:', err);
+                    showToast('Failed to load saved sheet data', 'error');
+                });
         }
 
         // Rename sheet
@@ -1571,7 +1850,7 @@ if ($sheet_id === 0) {
             el.classList.remove('saving', 'saved', 'error');
             el.classList.add(status);
 
-            switch(status) {
+            switch (status) {
                 case 'saving':
                     el.innerHTML = '<div class="save-spinner"></div> Saving...';
                     break;
