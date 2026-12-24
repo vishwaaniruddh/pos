@@ -55,8 +55,9 @@ mysqli_query($con, "CREATE TABLE IF NOT EXISTS stock_scan_sheet_items (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8");
 
 /**
- * Attach live `actual_qty` from `phppos_items.quantity` to saved scan sheet rows
- * without mutating the snapshot `available_qty` (scanned-time qty).
+ * Attach live `actual_qty` (`phppos_items.quantity`) AND `stock_diff_qty`
+ * (matching `reports/stock.php` / `getstock.php`: abs(Sold Qty - Total Qty))
+ * using batched GROUP BY queries so even 1,000+ rows load in milliseconds.
  */
 function attachLiveActualQty(mysqli $con, array $rows): array {
     if (empty($rows)) return $rows;
@@ -70,29 +71,101 @@ function attachLiveActualQty(mysqli $con, array $rows): array {
         if ($nm !== '') $byName[$nm] = $nm;
     }
 
-    $liveByBarcode = [];
-    $liveByName = [];
+    $liveByBarcode = []; // lower(item_number) => [item_id, name, qty]
+    $liveByName = [];    // lower(name) => [item_id, name, qty]
+    $matchedNames = [];  // original name => true
+    $matchedItemIds = []; // int item_id => true
 
     foreach (array_chunk(array_values($byBarcode), 400) as $chunk) {
         $escaped = array_map(static fn($v) => "'" . mysqli_real_escape_string($con, $v) . "'", $chunk);
-        $sql = "SELECT item_number, quantity FROM phppos_items WHERE item_number IN (" . implode(',', $escaped) . ")";
+        $sql = "SELECT item_id, name, item_number, quantity FROM phppos_items WHERE item_number IN (" . implode(',', $escaped) . ")";
         $res = @mysqli_query($con, $sql);
         if ($res) {
             while ($lr = mysqli_fetch_assoc($res)) {
-                $k = strtolower(trim((string)($lr['item_number'] ?? '')));
-                if ($k !== '') $liveByBarcode[$k] = floatval($lr['quantity']);
+                $bcK = strtolower(trim((string)($lr['item_number'] ?? '')));
+                $nm = trim((string)($lr['name'] ?? ''));
+                $nmK = strtolower($nm);
+                $iid = intval($lr['item_id'] ?? 0);
+                $info = ['item_id' => $iid, 'name' => $nm, 'qty' => floatval($lr['quantity'] ?? 0)];
+                if ($bcK !== '') $liveByBarcode[$bcK] = $info;
+                if ($nmK !== '') {
+                    $liveByName[$nmK] = $info;
+                    $matchedNames[$nm] = $nm;
+                }
+                if ($iid > 0) $matchedItemIds[$iid] = $iid;
             }
         }
     }
 
     foreach (array_chunk(array_values($byName), 400) as $chunk) {
         $escaped = array_map(static fn($v) => "'" . mysqli_real_escape_string($con, $v) . "'", $chunk);
-        $sql = "SELECT name, quantity FROM phppos_items WHERE name IN (" . implode(',', $escaped) . ")";
+        $sql = "SELECT item_id, name, item_number, quantity FROM phppos_items WHERE name IN (" . implode(',', $escaped) . ")";
         $res = @mysqli_query($con, $sql);
         if ($res) {
             while ($lr = mysqli_fetch_assoc($res)) {
-                $k = strtolower(trim((string)($lr['name'] ?? '')));
-                if ($k !== '') $liveByName[$k] = floatval($lr['quantity']);
+                $nm = trim((string)($lr['name'] ?? ''));
+                $nmK = strtolower($nm);
+                $iid = intval($lr['item_id'] ?? 0);
+                $info = ['item_id' => $iid, 'name' => $nm, 'qty' => floatval($lr['quantity'] ?? 0)];
+                if ($nmK !== '') {
+                    $liveByName[$nmK] = $info;
+                    $matchedNames[$nm] = $nm;
+                }
+                if ($iid > 0) $matchedItemIds[$iid] = $iid;
+            }
+        }
+    }
+
+    // Batched lookups matching getstock.php (Approval 'A', Sold 'S', Rent, Purchase)
+    $approvalMap = []; // lower(name) => net qty
+    $soldMap = [];     // lower(name) => net qty
+    $rentMap = [];     // lower(name) => net qty
+    $purchaseMap = []; // int item_id => total purchase qty
+
+    foreach (array_chunk(array_values($matchedNames), 400) as $chunk) {
+        $escaped = array_map(static fn($v) => "'" . mysqli_real_escape_string($con, $v) . "'", $chunk);
+        $inNames = implode(',', $escaped);
+
+        $resA = @mysqli_query($con, "SELECT item_id, COALESCE(SUM(qty),0) - COALESCE(SUM(return_qty),0) AS net_qty
+            FROM approval_detail
+            WHERE item_id IN ({$inNames}) AND bill_id IN (SELECT bill_id FROM approval WHERE status = 'A')
+            GROUP BY item_id");
+        if ($resA) {
+            while ($ar = mysqli_fetch_assoc($resA)) {
+                $approvalMap[strtolower(trim((string)$ar['item_id']))] = floatval($ar['net_qty'] ?? 0);
+            }
+        }
+
+        $resS = @mysqli_query($con, "SELECT item_id, COALESCE(SUM(qty),0) - COALESCE(SUM(return_qty),0) AS net_qty
+            FROM approval_detail
+            WHERE item_id IN ({$inNames}) AND bill_id IN (SELECT bill_id FROM approval WHERE status = 'S')
+            GROUP BY item_id");
+        if ($resS) {
+            while ($sr = mysqli_fetch_assoc($resS)) {
+                $soldMap[strtolower(trim((string)$sr['item_id']))] = floatval($sr['net_qty'] ?? 0);
+            }
+        }
+
+        $resR = @mysqli_query($con, "SELECT item_id, COALESCE(SUM(qty),0) - COALESCE(SUM(return_qty),0) AS net_qty
+            FROM order_detail
+            WHERE item_id IN ({$inNames}) AND bill_id IN (SELECT bill_id FROM phppos_rent WHERE booking_status = 'Picked' OR booking_status = '' OR booking_status = 'Returned')
+            GROUP BY item_id");
+        if ($resR) {
+            while ($rr = mysqli_fetch_assoc($resR)) {
+                $rentMap[strtolower(trim((string)$rr['item_id']))] = floatval($rr['net_qty'] ?? 0);
+            }
+        }
+    }
+
+    foreach (array_chunk(array_values($matchedItemIds), 400) as $chunk) {
+        $inIds = implode(',', array_map('intval', $chunk));
+        $resP = @mysqli_query($con, "SELECT item_id, COALESCE(SUM(qty),0) AS total_qty
+            FROM phppos_purchase_details
+            WHERE item_id IN ({$inIds})
+            GROUP BY item_id");
+        if ($resP) {
+            while ($pr = mysqli_fetch_assoc($resP)) {
+                $purchaseMap[intval($pr['item_id'])] = floatval($pr['total_qty'] ?? 0);
             }
         }
     }
@@ -100,15 +173,41 @@ function attachLiveActualQty(mysqli $con, array $rows): array {
     foreach ($rows as &$r) {
         $bcL = strtolower(trim((string)($r['item_number'] ?? '')));
         $nmL = strtolower(trim((string)($r['name'] ?? '')));
-        if ($bcL !== '' && array_key_exists($bcL, $liveByBarcode)) {
-            $r['actual_qty'] = $liveByBarcode[$bcL];
+        $info = null;
+        if ($bcL !== '' && isset($liveByBarcode[$bcL])) {
+            $info = $liveByBarcode[$bcL];
+        } elseif ($nmL !== '' && isset($liveByName[$nmL])) {
+            $info = $liveByName[$nmL];
+        }
+
+        if ($info !== null) {
+            $liveQty = $info['qty'];
+            $keyL = strtolower($info['name']);
+            $apqt = $approvalMap[$keyL] ?? 0.0;
+            $apqt2 = $soldMap[$keyL] ?? 0.0;
+            $rentqty = $rentMap[$keyL] ?? 0.0;
+            $ttl = $liveQty + $apqt + $apqt2 + $rentqty;
+            $purchased = $purchaseMap[$info['item_id']] ?? 0.0;
+            $showThisQty = ($purchased > 0) ? $purchased : $ttl;
+            $stockDiffQty = abs($apqt2 - $showThisQty);
+
+            $r['actual_qty'] = $liveQty;
             $r['actual_found'] = 1;
-        } elseif ($nmL !== '' && array_key_exists($nmL, $liveByName)) {
-            $r['actual_qty'] = $liveByName[$nmL];
-            $r['actual_found'] = 1;
+            $r['stock_total_qty'] = round($showThisQty, 2);
+            $r['stock_sold_qty'] = round($apqt2, 2);
+            $r['stock_approval_qty'] = round($apqt, 2);
+            $r['stock_rent_qty'] = round($rentqty, 2);
+            $r['stock_purchase_qty'] = round($purchased, 2);
+            $r['stock_diff_qty'] = round($stockDiffQty, 2);
         } else {
             $r['actual_qty'] = floatval($r['available_qty'] ?? 0);
             $r['actual_found'] = 0;
+            $r['stock_total_qty'] = 0;
+            $r['stock_sold_qty'] = 0;
+            $r['stock_approval_qty'] = 0;
+            $r['stock_rent_qty'] = 0;
+            $r['stock_purchase_qty'] = 0;
+            $r['stock_diff_qty'] = 0;
         }
     }
     unset($r);
@@ -173,6 +272,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         }
 
         if ($row) {
+            $enriched = attachLiveActualQty($con, [[
+                'item_number' => $row['item_number'],
+                'name' => $row['name'],
+                'available_qty' => $row['quantity'],
+            ]]);
+            $row['actual_qty'] = $enriched[0]['actual_qty'] ?? floatval($row['quantity']);
+            $row['actual_found'] = $enriched[0]['actual_found'] ?? 1;
+            $row['stock_diff_qty'] = $enriched[0]['stock_diff_qty'] ?? 0;
+            $row['stock_total_qty'] = $enriched[0]['stock_total_qty'] ?? 0;
+            $row['stock_sold_qty'] = $enriched[0]['stock_sold_qty'] ?? 0;
+            $row['stock_approval_qty'] = $enriched[0]['stock_approval_qty'] ?? 0;
+            $row['stock_rent_qty'] = $enriched[0]['stock_rent_qty'] ?? 0;
+            $row['stock_purchase_qty'] = $enriched[0]['stock_purchase_qty'] ?? 0;
             echo json_encode(['status' => 'success', 'data' => $row]);
         } else {
             echo json_encode(['status' => 'error', 'message' => "Item with item_number/barcode '$item_number' not found in database!"]);
@@ -1064,6 +1176,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
         <div class="stats-summary">
             <div class="stat-badge">Scanned Rows: <strong id="stat_total_items">0</strong></div>
             <div class="stat-badge">Actual Qty: <strong id="stat_actual_qty">0</strong></div>
+            <div class="stat-badge">Diff Qty (stock.php): <strong id="stat_stock_diff_qty" style="color: #334155;">0</strong></div>
             <div class="stat-badge">Scanned Time Qty: <strong id="stat_system_qty">0</strong></div>
             <div class="stat-badge">Scanned Qty: <strong id="stat_scanned_qty" style="color: var(--sheet-green);">0</strong></div>
             <div class="stat-badge">Available - Scanned: <strong id="stat_diff_qty" style="color: #d97706;">0</strong></div>
@@ -1074,16 +1187,17 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
     <div class="sheet-container">
         <table class="sheet-grid" id="stockTable">
             <colgroup>
-                <col style="width: 48px;">
-                <col style="width: 15%;">
-                <col style="width: 9%;">
+                <col style="width: 44px;">
                 <col style="width: 14%;">
+                <col style="width: 8%;">
+                <col style="width: 12%;">
+                <col style="width: 8%;">
+                <col style="width: 8%;">
+                <col style="width: 8%;">
                 <col style="width: 9%;">
                 <col style="width: 9%;">
                 <col style="width: 10%;">
-                <col style="width: 10%;">
-                <col style="width: 11%;">
-                <col style="width: 56px;">
+                <col style="width: 50px;">
             </colgroup>
             <thead>
                 <!-- Row 1: Excel Column Letters -->
@@ -1097,16 +1211,17 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                     <th>F</th>
                     <th>G</th>
                     <th>H</th>
+                    <th>I</th>
                     <th class="btn-action"></th>
                 </tr>
-                <!-- Row 2: Table Column Titles (Available Qty spans Actual + Scanned Time) -->
+                <!-- Row 2: Table Column Titles (Available Qty spans Actual + Diff Qty + Scanned Time) -->
                 <tr class="col-title-row">
                     <th class="col-row-no" rowspan="2"></th>
                     <th rowspan="2">SKU / Item Code</th>
                     <th rowspan="2">Barcode #</th>
                     <th rowspan="2">Category</th>
                     <th rowspan="2" style="text-align: right;">Price (₹)</th>
-                    <th colspan="2" style="text-align: center;">Available Qty</th>
+                    <th colspan="3" style="text-align: center;">Available Qty</th>
                     <th rowspan="2" style="text-align: center;">Scanned Qty</th>
                     <th rowspan="2" style="text-align: right;">Available - Scanned</th>
                     <th rowspan="2" class="btn-action" style="text-align: center;">Action</th>
@@ -1114,6 +1229,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 <!-- Row 2b: Sub-columns under Available Qty -->
                 <tr class="col-subtitle-row">
                     <th title="Live quantity from phppos_items right now">Actual</th>
+                    <th title="Difference Qty from reports/stock.php = |Total Qty - Sold Qty|">Diff Qty</th>
                     <th title="Snapshot quantity saved when this item was scanned">Scanned Time</th>
                 </tr>
                 <!-- Row 3: Column Filters -->
@@ -1126,6 +1242,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                     <th><input type="text" class="col-filter-input" data-col="category" placeholder="Filter Category..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="price" placeholder="Filter Price..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="actualqty" placeholder="Filter Actual..." autocomplete="off"></th>
+                    <th><input type="text" class="col-filter-input" data-col="stockdiff" placeholder="Filter Diff..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="availqty" placeholder="Filter Scan Qty..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="scannedqty" placeholder="Filter Scanned..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="diffqty" placeholder="Filter Diff..." autocomplete="off"></th>
@@ -1138,7 +1255,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             </thead>
             <tbody id="tableBody">
                 <tr id="emptyRow">
-                    <td colspan="10">
+                    <td colspan="11">
                         <div class="empty-placeholder">
                             <i class="fa-solid fa-barcode"></i>
                             <h3>Ready for Barcode Scanning</h3>
@@ -1177,7 +1294,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
         let syncWaiters = [];
 
         // Cached stat DOM elements
-        let elStatTotal, elStatActual, elStatSys, elStatScanned, elStatDiff, elTbody, elBarcodeInput, elSearchInput;
+        let elStatTotal, elStatActual, elStatStockDiff, elStatSys, elStatScanned, elStatDiff, elTbody, elBarcodeInput, elSearchInput;
 
         // Lazy-init AudioContext on first user beep (avoids idle overhead)
         let audioCtx = null;
@@ -1233,6 +1350,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
         document.addEventListener('DOMContentLoaded', function () {
             elStatTotal = document.getElementById('stat_total_items');
             elStatActual = document.getElementById('stat_actual_qty');
+            elStatStockDiff = document.getElementById('stat_stock_diff_qty');
             elStatSys = document.getElementById('stat_system_qty');
             elStatScanned = document.getElementById('stat_scanned_qty');
             elStatDiff = document.getElementById('stat_diff_qty');
@@ -1309,6 +1427,12 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             const availQty = parseFloat(item.quantity !== undefined ? item.quantity : (item.available_qty || 0)) || 0;
             const actualQty = item.actual_qty !== undefined ? (parseFloat(item.actual_qty) || 0) : availQty;
             const actualFound = item.actual_found !== undefined ? (parseInt(item.actual_found, 10) === 1) : true;
+            const stockDiffQty = parseFloat(item.stock_diff_qty || 0) || 0;
+            const stockTotalQty = parseFloat(item.stock_total_qty || 0) || 0;
+            const stockSoldQty = parseFloat(item.stock_sold_qty || 0) || 0;
+            const stockApprovalQty = parseFloat(item.stock_approval_qty || 0) || 0;
+            const stockRentQty = parseFloat(item.stock_rent_qty || 0) || 0;
+            const stockPurchaseQty = parseFloat(item.stock_purchase_qty || 0) || 0;
             const scannedQty = Math.max(0, parseInt(initialScanned, 10) || 0);
             const diffQty = parseFloat((availQty - scannedQty).toFixed(2));
 
@@ -1329,6 +1453,12 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 priceStr,
                 actualQty,
                 actualFound,
+                stockDiffQty,
+                stockTotalQty,
+                stockSoldQty,
+                stockApprovalQty,
+                stockRentQty,
+                stockPurchaseQty,
                 availQty,
                 availStr: String(availQty),
                 scannedQty,
@@ -1338,6 +1468,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 _catL: catL,
                 _priceL: priceStr.toLowerCase(),
                 _actualL: String(actualQty).toLowerCase(),
+                _stockDiffL: String(stockDiffQty).toLowerCase(),
                 _availL: String(availQty).toLowerCase(),
                 _scannedL: String(scannedQty),
                 _diffL: (diffQty > 0 ? '+' : '') + String(diffQty),
@@ -1364,6 +1495,11 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 ? `<span class="actual-drift-dot"></span>${rowObj.actualQty}`
                 : `${rowObj.actualQty}`;
 
+            const stockDiffTitle = rowObj.actualFound
+                ? `stock.php Difference Qty = |Total ${rowObj.stockTotalQty} - Sold ${rowObj.stockSoldQty}| (Purchase: ${rowObj.stockPurchaseQty}, Approval: ${rowObj.stockApprovalQty}, Rent: ${rowObj.stockRentQty})`
+                : 'Item not found in live phppos_items';
+            const stockDiffDisplay = rowObj.actualFound ? `${rowObj.stockDiffQty}` : '-';
+
             tr.innerHTML =
                 `<td class="cell-row-no">${visualIdx}</td>` +
                 `<td class="mono" style="font-weight: 600; color: #0969da;" title="${escapeHtml(rowObj.sku)}">${escapeHtml(rowObj.sku)}</td>` +
@@ -1371,6 +1507,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 `<td title="${escapeHtml(rowObj.category)}">${escapeHtml(rowObj.category)}</td>` +
                 `<td class="mono" style="text-align: right;">${rowObj.priceStr}</td>` +
                 `<td class="${actualClass}" style="text-align: right; font-weight: 600;" title="${escapeHtml(actualTitle)}">${actualInner}</td>` +
+                `<td class="mono col-stock-diff" style="text-align: right; font-weight: 600; color: #334155;" title="${escapeHtml(stockDiffTitle)}">${stockDiffDisplay}</td>` +
                 `<td class="mono col-qty" style="text-align: right; font-weight: 600; color: #475569;" title="Quantity saved when scanned">${rowObj.availQty}</td>` +
                 `<td class="mono" style="text-align: center;"><input type="number" class="scanned-input" value="${rowObj.scannedQty}" min="0"></td>` +
                 `<td class="mono col-diff" style="text-align: right; font-weight: 600;">${renderDiffHtml(rowObj.diffQty)}</td>` +
@@ -1399,7 +1536,13 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                     unit_price: it.unit_price || 0,
                     quantity: it.available_qty !== undefined ? it.available_qty : (it.quantity || 0),
                     actual_qty: it.actual_qty !== undefined ? it.actual_qty : (it.available_qty !== undefined ? it.available_qty : (it.quantity || 0)),
-                    actual_found: it.actual_found !== undefined ? it.actual_found : 1
+                    actual_found: it.actual_found !== undefined ? it.actual_found : 1,
+                    stock_diff_qty: it.stock_diff_qty || 0,
+                    stock_total_qty: it.stock_total_qty || 0,
+                    stock_sold_qty: it.stock_sold_qty || 0,
+                    stock_approval_qty: it.stock_approval_qty || 0,
+                    stock_rent_qty: it.stock_rent_qty || 0,
+                    stock_purchase_qty: it.stock_purchase_qty || 0
                 }, it.scanned_qty !== undefined ? it.scanned_qty : 1, it.id || 0);
             }
 
@@ -1593,12 +1736,14 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
         // O(N) pure-memory totals (< 0.2ms for 1,000+ rows, zero DOM queries)
         function calculateTotals() {
             let totalActualQty = 0;
+            let totalStockDiffQty = 0;
             let totalSystemQty = 0;
             let totalScannedQty = 0;
 
             for (let i = 0; i < rowsList.length; i++) {
                 const r = rowsList[i];
                 totalActualQty += r.actualQty;
+                totalStockDiffQty += r.stockDiffQty;
                 totalSystemQty += r.availQty;
                 totalScannedQty += r.scannedQty;
             }
@@ -1606,6 +1751,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             const totalDiff = parseFloat((totalSystemQty - totalScannedQty).toFixed(2));
             if (elStatTotal) elStatTotal.textContent = String(rowsList.length);
             if (elStatActual) elStatActual.textContent = String(parseFloat(totalActualQty.toFixed(2)));
+            if (elStatStockDiff) elStatStockDiff.textContent = String(parseFloat(totalStockDiffQty.toFixed(2)));
             if (elStatSys) elStatSys.textContent = String(parseFloat(totalSystemQty.toFixed(2)));
             if (elStatScanned) elStatScanned.textContent = String(totalScannedQty);
 
@@ -1618,7 +1764,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
         function collectActiveFilters() {
             const filters = {
                 search: elSearchInput ? elSearchInput.value.toLowerCase().trim() : '',
-                sku: '', barcode: '', category: '', price: '', actualqty: '', availqty: '', scannedqty: '', diffqty: ''
+                sku: '', barcode: '', category: '', price: '', actualqty: '', stockdiff: '', availqty: '', scannedqty: '', diffqty: ''
             };
             document.querySelectorAll('.col-filter-input').forEach(input => {
                 const col = input.getAttribute('data-col');
@@ -1629,7 +1775,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
 
         function hasActiveFilters() {
             const f = collectActiveFilters();
-            return !!(f.search || f.sku || f.barcode || f.category || f.price || f.actualqty || f.availqty || f.scannedqty || f.diffqty);
+            return !!(f.search || f.sku || f.barcode || f.category || f.price || f.actualqty || f.stockdiff || f.availqty || f.scannedqty || f.diffqty);
         }
 
         function applyRowFilterSingle(r, f) {
@@ -1642,6 +1788,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             if (show && f.category && !r._catL.includes(f.category)) show = false;
             if (show && f.price && !r._priceL.includes(f.price)) show = false;
             if (show && f.actualqty && !r._actualL.includes(f.actualqty)) show = false;
+            if (show && f.stockdiff && !r._stockDiffL.includes(f.stockdiff)) show = false;
             if (show && f.availqty && !r._availL.includes(f.availqty)) show = false;
             if (show && f.scannedqty && !r._scannedL.includes(f.scannedqty)) show = false;
             if (show && f.diffqty && !r._diffL.includes(f.diffqty)) show = false;
@@ -1694,7 +1841,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
 
             elTbody.innerHTML = `
                 <tr id="emptyRow">
-                    <td colspan="10">
+                    <td colspan="11">
                         <div class="empty-placeholder">
                             <i class="fa-solid fa-barcode"></i>
                             <h3>Ready for Barcode Scanning</h3>
@@ -1722,13 +1869,13 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             }
 
             const data = [
-                ['#', 'SKU / Item Code', 'Barcode #', 'Category', 'Price (₹)', 'Available Qty (Actual)', 'Available Qty (Scanned Time)', 'Scanned Qty', 'Available - Scanned']
+                ['#', 'SKU / Item Code', 'Barcode #', 'Category', 'Price (₹)', 'Available Qty (Actual)', 'Difference Qty (stock.php)', 'Available Qty (Scanned Time)', 'Scanned Qty', 'Available - Scanned']
             ];
 
             for (let i = 0; i < rowsList.length; i++) {
                 const r = rowsList[i];
                 if (r._hidden) continue;
-                data.push([i + 1, r.sku, r.itemNumber, r.category, r.unitPriceNum, r.actualQty, r.availQty, r.scannedQty, r.diffQty]);
+                data.push([i + 1, r.sku, r.itemNumber, r.category, r.unitPriceNum, r.actualQty, r.stockDiffQty, r.availQty, r.scannedQty, r.diffQty]);
             }
 
             const ws = XLSX.utils.aoa_to_sheet(data);
@@ -1746,7 +1893,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             }
 
             const csvLines = [
-                '"#","SKU / Item Code","Barcode #","Category","Price (₹)","Available Qty (Actual)","Available Qty (Scanned Time)","Scanned Qty","Available - Scanned"'
+                '"#","SKU / Item Code","Barcode #","Category","Price (₹)","Available Qty (Actual)","Difference Qty (stock.php)","Available Qty (Scanned Time)","Scanned Qty","Available - Scanned"'
             ];
 
             for (let i = 0; i < rowsList.length; i++) {
@@ -1755,7 +1902,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 const sku = r.sku.replace(/"/g, '""');
                 const barcode = r.itemNumber.replace(/"/g, '""');
                 const cat = r.category.replace(/"/g, '""');
-                csvLines.push(`"${i + 1}","${sku}","${barcode}","${cat}","${r.priceStr}","${r.actualQty}","${r.availQty}","${r.scannedQty}","${r.diffQty}"`);
+                csvLines.push(`"${i + 1}","${sku}","${barcode}","${cat}","${r.priceStr}","${r.actualQty}","${r.stockDiffQty}","${r.availQty}","${r.scannedQty}","${r.diffQty}"`);
             }
 
             const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
