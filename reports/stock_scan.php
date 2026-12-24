@@ -54,6 +54,68 @@ mysqli_query($con, "CREATE TABLE IF NOT EXISTS stock_scan_sheet_items (
     FOREIGN KEY (sheet_id) REFERENCES stock_scan_sheets(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8");
 
+/**
+ * Attach live `actual_qty` from `phppos_items.quantity` to saved scan sheet rows
+ * without mutating the snapshot `available_qty` (scanned-time qty).
+ */
+function attachLiveActualQty(mysqli $con, array $rows): array {
+    if (empty($rows)) return $rows;
+
+    $byBarcode = [];
+    $byName = [];
+    foreach ($rows as $r) {
+        $bc = trim((string)($r['item_number'] ?? ''));
+        $nm = trim((string)($r['name'] ?? ''));
+        if ($bc !== '') $byBarcode[$bc] = $bc;
+        if ($nm !== '') $byName[$nm] = $nm;
+    }
+
+    $liveByBarcode = [];
+    $liveByName = [];
+
+    foreach (array_chunk(array_values($byBarcode), 400) as $chunk) {
+        $escaped = array_map(static fn($v) => "'" . mysqli_real_escape_string($con, $v) . "'", $chunk);
+        $sql = "SELECT item_number, quantity FROM phppos_items WHERE item_number IN (" . implode(',', $escaped) . ")";
+        $res = @mysqli_query($con, $sql);
+        if ($res) {
+            while ($lr = mysqli_fetch_assoc($res)) {
+                $k = strtolower(trim((string)($lr['item_number'] ?? '')));
+                if ($k !== '') $liveByBarcode[$k] = floatval($lr['quantity']);
+            }
+        }
+    }
+
+    foreach (array_chunk(array_values($byName), 400) as $chunk) {
+        $escaped = array_map(static fn($v) => "'" . mysqli_real_escape_string($con, $v) . "'", $chunk);
+        $sql = "SELECT name, quantity FROM phppos_items WHERE name IN (" . implode(',', $escaped) . ")";
+        $res = @mysqli_query($con, $sql);
+        if ($res) {
+            while ($lr = mysqli_fetch_assoc($res)) {
+                $k = strtolower(trim((string)($lr['name'] ?? '')));
+                if ($k !== '') $liveByName[$k] = floatval($lr['quantity']);
+            }
+        }
+    }
+
+    foreach ($rows as &$r) {
+        $bcL = strtolower(trim((string)($r['item_number'] ?? '')));
+        $nmL = strtolower(trim((string)($r['name'] ?? '')));
+        if ($bcL !== '' && array_key_exists($bcL, $liveByBarcode)) {
+            $r['actual_qty'] = $liveByBarcode[$bcL];
+            $r['actual_found'] = 1;
+        } elseif ($nmL !== '' && array_key_exists($nmL, $liveByName)) {
+            $r['actual_qty'] = $liveByName[$nmL];
+            $r['actual_found'] = 1;
+        } else {
+            $r['actual_qty'] = floatval($r['available_qty'] ?? 0);
+            $r['actual_found'] = 0;
+        }
+    }
+    unset($r);
+
+    return $rows;
+}
+
 function recalcScanSheetTotals(mysqli $con, int $sheetId): void {
     $totStmt = mysqli_prepare($con, "SELECT COUNT(*) AS cnt, COALESCE(SUM(available_qty), 0) AS sys_qty, COALESCE(SUM(scanned_qty), 0) AS scan_qty FROM stock_scan_sheet_items WHERE sheet_id = ?");
     if (!$totStmt) return;
@@ -293,6 +355,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         }
         mysqli_stmt_close($stmt);
 
+        $items = attachLiveActualQty($con, $items);
+
         echo json_encode(['status' => 'success', 'sheet' => $sheet, 'items' => $items]);
         exit;
     }
@@ -367,6 +431,7 @@ if ($stmtPre) {
     }
     mysqli_stmt_close($stmtPre);
 }
+$preloaded_items = attachLiveActualQty($con, $preloaded_items);
 $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 ?>
 <!DOCTYPE html>
@@ -613,11 +678,12 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             font-size: 11px;
             text-align: center;
             padding: 4px;
+            height: 24px;
             border-right: 1px solid var(--sheet-border);
             border-bottom: 1px solid #d8dee4;
             position: sticky;
             top: 0;
-            z-index: 14;
+            z-index: 16;
             user-select: none;
         }
 
@@ -626,14 +692,37 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             color: var(--text-dark);
             font-weight: 600;
             font-size: 12px;
-            padding: 8px 12px;
+            padding: 6px 10px;
+            height: 28px;
+            border-right: 1px solid var(--sheet-border);
+            border-bottom: 1px solid #cbd5e1;
+            position: sticky;
+            top: 24px;
+            z-index: 15;
+            user-select: none;
+            text-align: left;
+        }
+
+        table.sheet-grid tr.col-title-row th[rowspan="2"] {
+            border-bottom: 2px solid #b1b8c0;
+            vertical-align: middle;
+        }
+
+        table.sheet-grid tr.col-subtitle-row th {
+            background-color: #f1f5f9;
+            color: #334155;
+            font-weight: 600;
+            font-size: 11px;
+            padding: 4px 8px;
+            height: 26px;
             border-right: 1px solid var(--sheet-border);
             border-bottom: 2px solid #b1b8c0;
             position: sticky;
-            top: 25px;
-            z-index: 13;
+            top: 52px;
+            z-index: 14;
             user-select: none;
-            text-align: left;
+            text-align: right;
+            white-space: nowrap;
         }
 
         /* Column Filter Row */
@@ -643,8 +732,23 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             border-right: 1px solid var(--sheet-border);
             border-bottom: 2px solid #e0c860;
             position: sticky;
-            top: 57px;
-            z-index: 12;
+            top: 78px;
+            z-index: 13;
+        }
+
+        td.col-actual-changed {
+            background-color: #f8fafc;
+            color: #0f172a;
+        }
+
+        .actual-drift-dot {
+            display: inline-block;
+            width: 6px;
+            height: 6px;
+            border-radius: 9999px;
+            background-color: #475569;
+            margin-right: 5px;
+            vertical-align: middle;
         }
 
         .col-filter-input {
@@ -959,7 +1063,8 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
 
         <div class="stats-summary">
             <div class="stat-badge">Scanned Rows: <strong id="stat_total_items">0</strong></div>
-            <div class="stat-badge">System Qty: <strong id="stat_system_qty">0</strong></div>
+            <div class="stat-badge">Actual Qty: <strong id="stat_actual_qty">0</strong></div>
+            <div class="stat-badge">Scanned Time Qty: <strong id="stat_system_qty">0</strong></div>
             <div class="stat-badge">Scanned Qty: <strong id="stat_scanned_qty" style="color: var(--sheet-green);">0</strong></div>
             <div class="stat-badge">Available - Scanned: <strong id="stat_diff_qty" style="color: #d97706;">0</strong></div>
         </div>
@@ -969,15 +1074,16 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
     <div class="sheet-container">
         <table class="sheet-grid" id="stockTable">
             <colgroup>
-                <col style="width: 50px;">
-                <col style="width: 17%;">
+                <col style="width: 48px;">
+                <col style="width: 15%;">
+                <col style="width: 9%;">
+                <col style="width: 14%;">
+                <col style="width: 9%;">
+                <col style="width: 9%;">
                 <col style="width: 10%;">
-                <col style="width: 16%;">
+                <col style="width: 10%;">
                 <col style="width: 11%;">
-                <col style="width: 11%;">
-                <col style="width: 12%;">
-                <col style="width: 12%;">
-                <col style="width: 60px;">
+                <col style="width: 56px;">
             </colgroup>
             <thead>
                 <!-- Row 1: Excel Column Letters -->
@@ -990,19 +1096,25 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                     <th>E</th>
                     <th>F</th>
                     <th>G</th>
+                    <th>H</th>
                     <th class="btn-action"></th>
                 </tr>
-                <!-- Row 2: Table Column Titles -->
+                <!-- Row 2: Table Column Titles (Available Qty spans Actual + Scanned Time) -->
                 <tr class="col-title-row">
-                    <th class="col-row-no"></th>
-                    <th>SKU / Item Code</th>
-                    <th>Barcode #</th>
-                    <th>Category</th>
-                    <th style="text-align: right;">Price (₹)</th>
-                    <th style="text-align: right;">Available Qty</th>
-                    <th style="text-align: center;">Scanned Qty</th>
-                    <th style="text-align: right;">Available - Scanned</th>
-                    <th class="btn-action" style="text-align: center;">Action</th>
+                    <th class="col-row-no" rowspan="2"></th>
+                    <th rowspan="2">SKU / Item Code</th>
+                    <th rowspan="2">Barcode #</th>
+                    <th rowspan="2">Category</th>
+                    <th rowspan="2" style="text-align: right;">Price (₹)</th>
+                    <th colspan="2" style="text-align: center;">Available Qty</th>
+                    <th rowspan="2" style="text-align: center;">Scanned Qty</th>
+                    <th rowspan="2" style="text-align: right;">Available - Scanned</th>
+                    <th rowspan="2" class="btn-action" style="text-align: center;">Action</th>
+                </tr>
+                <!-- Row 2b: Sub-columns under Available Qty -->
+                <tr class="col-subtitle-row">
+                    <th title="Live quantity from phppos_items right now">Actual</th>
+                    <th title="Snapshot quantity saved when this item was scanned">Scanned Time</th>
                 </tr>
                 <!-- Row 3: Column Filters -->
                 <tr class="col-filter-row">
@@ -1013,7 +1125,8 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                     <th><input type="text" class="col-filter-input" data-col="barcode" placeholder="Filter Barcode..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="category" placeholder="Filter Category..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="price" placeholder="Filter Price..." autocomplete="off"></th>
-                    <th><input type="text" class="col-filter-input" data-col="availqty" placeholder="Filter Qty..." autocomplete="off"></th>
+                    <th><input type="text" class="col-filter-input" data-col="actualqty" placeholder="Filter Actual..." autocomplete="off"></th>
+                    <th><input type="text" class="col-filter-input" data-col="availqty" placeholder="Filter Scan Qty..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="scannedqty" placeholder="Filter Scanned..." autocomplete="off"></th>
                     <th><input type="text" class="col-filter-input" data-col="diffqty" placeholder="Filter Diff..." autocomplete="off"></th>
                     <th class="btn-action" style="text-align: center;">
@@ -1025,7 +1138,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             </thead>
             <tbody id="tableBody">
                 <tr id="emptyRow">
-                    <td colspan="9">
+                    <td colspan="10">
                         <div class="empty-placeholder">
                             <i class="fa-solid fa-barcode"></i>
                             <h3>Ready for Barcode Scanning</h3>
@@ -1064,7 +1177,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
         let syncWaiters = [];
 
         // Cached stat DOM elements
-        let elStatTotal, elStatSys, elStatScanned, elStatDiff, elTbody, elBarcodeInput, elSearchInput;
+        let elStatTotal, elStatActual, elStatSys, elStatScanned, elStatDiff, elTbody, elBarcodeInput, elSearchInput;
 
         // Lazy-init AudioContext on first user beep (avoids idle overhead)
         let audioCtx = null;
@@ -1119,6 +1232,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
 
         document.addEventListener('DOMContentLoaded', function () {
             elStatTotal = document.getElementById('stat_total_items');
+            elStatActual = document.getElementById('stat_actual_qty');
             elStatSys = document.getElementById('stat_system_qty');
             elStatScanned = document.getElementById('stat_scanned_qty');
             elStatDiff = document.getElementById('stat_diff_qty');
@@ -1193,6 +1307,8 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             const unitPriceNum = parseFloat(item.unit_price || 0) || 0;
             const priceStr = unitPriceNum.toFixed(2);
             const availQty = parseFloat(item.quantity !== undefined ? item.quantity : (item.available_qty || 0)) || 0;
+            const actualQty = item.actual_qty !== undefined ? (parseFloat(item.actual_qty) || 0) : availQty;
+            const actualFound = item.actual_found !== undefined ? (parseInt(item.actual_found, 10) === 1) : true;
             const scannedQty = Math.max(0, parseInt(initialScanned, 10) || 0);
             const diffQty = parseFloat((availQty - scannedQty).toFixed(2));
 
@@ -1211,6 +1327,8 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 category,
                 unitPriceNum,
                 priceStr,
+                actualQty,
+                actualFound,
                 availQty,
                 availStr: String(availQty),
                 scannedQty,
@@ -1219,6 +1337,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 _barcodeL: barcodeL,
                 _catL: catL,
                 _priceL: priceStr.toLowerCase(),
+                _actualL: String(actualQty).toLowerCase(),
                 _availL: String(availQty).toLowerCase(),
                 _scannedL: String(scannedQty),
                 _diffL: (diffQty > 0 ? '+' : '') + String(diffQty),
@@ -1236,13 +1355,23 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             tr.dataset.rid = String(rowObj.rid);
             if (rowObj._hidden) tr.style.display = 'none';
 
+            const changed = rowObj.actualFound && rowObj.actualQty !== rowObj.availQty;
+            const actualClass = changed ? 'mono col-actual-qty col-actual-changed' : 'mono col-actual-qty';
+            const actualTitle = !rowObj.actualFound
+                ? 'Item not found in live phppos_items; showing scanned-time qty'
+                : (changed ? `Live POS qty changed since scan (was ${rowObj.availQty})` : 'Live POS qty matches scanned-time qty');
+            const actualInner = changed
+                ? `<span class="actual-drift-dot"></span>${rowObj.actualQty}`
+                : `${rowObj.actualQty}`;
+
             tr.innerHTML =
                 `<td class="cell-row-no">${visualIdx}</td>` +
                 `<td class="mono" style="font-weight: 600; color: #0969da;" title="${escapeHtml(rowObj.sku)}">${escapeHtml(rowObj.sku)}</td>` +
                 `<td class="mono" style="font-weight: 600;" title="${escapeHtml(rowObj.itemNumber)}">${escapeHtml(rowObj.itemNumber)}</td>` +
                 `<td title="${escapeHtml(rowObj.category)}">${escapeHtml(rowObj.category)}</td>` +
                 `<td class="mono" style="text-align: right;">${rowObj.priceStr}</td>` +
-                `<td class="mono col-qty" style="text-align: right; font-weight: 600;">${rowObj.availQty}</td>` +
+                `<td class="${actualClass}" style="text-align: right; font-weight: 600;" title="${escapeHtml(actualTitle)}">${actualInner}</td>` +
+                `<td class="mono col-qty" style="text-align: right; font-weight: 600; color: #475569;" title="Quantity saved when scanned">${rowObj.availQty}</td>` +
                 `<td class="mono" style="text-align: center;"><input type="number" class="scanned-input" value="${rowObj.scannedQty}" min="0"></td>` +
                 `<td class="mono col-diff" style="text-align: right; font-weight: 600;">${renderDiffHtml(rowObj.diffQty)}</td>` +
                 `<td class="btn-action" style="text-align: center;"><button type="button" class="btn-delete" title="Delete row"><i class="fa-solid fa-trash-can"></i></button></td>`;
@@ -1268,7 +1397,9 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                     item_number: it.item_number || '',
                     category: it.category || '',
                     unit_price: it.unit_price || 0,
-                    quantity: it.available_qty !== undefined ? it.available_qty : (it.quantity || 0)
+                    quantity: it.available_qty !== undefined ? it.available_qty : (it.quantity || 0),
+                    actual_qty: it.actual_qty !== undefined ? it.actual_qty : (it.available_qty !== undefined ? it.available_qty : (it.quantity || 0)),
+                    actual_found: it.actual_found !== undefined ? it.actual_found : 1
                 }, it.scanned_qty !== undefined ? it.scanned_qty : 1, it.id || 0);
             }
 
@@ -1461,17 +1592,20 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
 
         // O(N) pure-memory totals (< 0.2ms for 1,000+ rows, zero DOM queries)
         function calculateTotals() {
+            let totalActualQty = 0;
             let totalSystemQty = 0;
             let totalScannedQty = 0;
 
             for (let i = 0; i < rowsList.length; i++) {
                 const r = rowsList[i];
+                totalActualQty += r.actualQty;
                 totalSystemQty += r.availQty;
                 totalScannedQty += r.scannedQty;
             }
 
             const totalDiff = parseFloat((totalSystemQty - totalScannedQty).toFixed(2));
             if (elStatTotal) elStatTotal.textContent = String(rowsList.length);
+            if (elStatActual) elStatActual.textContent = String(parseFloat(totalActualQty.toFixed(2)));
             if (elStatSys) elStatSys.textContent = String(parseFloat(totalSystemQty.toFixed(2)));
             if (elStatScanned) elStatScanned.textContent = String(totalScannedQty);
 
@@ -1484,7 +1618,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
         function collectActiveFilters() {
             const filters = {
                 search: elSearchInput ? elSearchInput.value.toLowerCase().trim() : '',
-                sku: '', barcode: '', category: '', price: '', availqty: '', scannedqty: '', diffqty: ''
+                sku: '', barcode: '', category: '', price: '', actualqty: '', availqty: '', scannedqty: '', diffqty: ''
             };
             document.querySelectorAll('.col-filter-input').forEach(input => {
                 const col = input.getAttribute('data-col');
@@ -1495,7 +1629,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
 
         function hasActiveFilters() {
             const f = collectActiveFilters();
-            return !!(f.search || f.sku || f.barcode || f.category || f.price || f.availqty || f.scannedqty || f.diffqty);
+            return !!(f.search || f.sku || f.barcode || f.category || f.price || f.actualqty || f.availqty || f.scannedqty || f.diffqty);
         }
 
         function applyRowFilterSingle(r, f) {
@@ -1507,6 +1641,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             if (show && f.barcode && !r._barcodeL.includes(f.barcode)) show = false;
             if (show && f.category && !r._catL.includes(f.category)) show = false;
             if (show && f.price && !r._priceL.includes(f.price)) show = false;
+            if (show && f.actualqty && !r._actualL.includes(f.actualqty)) show = false;
             if (show && f.availqty && !r._availL.includes(f.availqty)) show = false;
             if (show && f.scannedqty && !r._scannedL.includes(f.scannedqty)) show = false;
             if (show && f.diffqty && !r._diffL.includes(f.diffqty)) show = false;
@@ -1559,7 +1694,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
 
             elTbody.innerHTML = `
                 <tr id="emptyRow">
-                    <td colspan="9">
+                    <td colspan="10">
                         <div class="empty-placeholder">
                             <i class="fa-solid fa-barcode"></i>
                             <h3>Ready for Barcode Scanning</h3>
@@ -1587,13 +1722,13 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             }
 
             const data = [
-                ['#', 'SKU / Item Code', 'Barcode #', 'Category', 'Price (₹)', 'Available Qty', 'Scanned Qty', 'Available - Scanned']
+                ['#', 'SKU / Item Code', 'Barcode #', 'Category', 'Price (₹)', 'Available Qty (Actual)', 'Available Qty (Scanned Time)', 'Scanned Qty', 'Available - Scanned']
             ];
 
             for (let i = 0; i < rowsList.length; i++) {
                 const r = rowsList[i];
                 if (r._hidden) continue;
-                data.push([i + 1, r.sku, r.itemNumber, r.category, r.unitPriceNum, r.availQty, r.scannedQty, r.diffQty]);
+                data.push([i + 1, r.sku, r.itemNumber, r.category, r.unitPriceNum, r.actualQty, r.availQty, r.scannedQty, r.diffQty]);
             }
 
             const ws = XLSX.utils.aoa_to_sheet(data);
@@ -1611,7 +1746,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
             }
 
             const csvLines = [
-                '"#","SKU / Item Code","Barcode #","Category","Price (₹)","Available Qty","Scanned Qty","Available - Scanned"'
+                '"#","SKU / Item Code","Barcode #","Category","Price (₹)","Available Qty (Actual)","Available Qty (Scanned Time)","Scanned Qty","Available - Scanned"'
             ];
 
             for (let i = 0; i < rowsList.length; i++) {
@@ -1620,7 +1755,7 @@ $preloaded_items_json = json_encode($preloaded_items, JSON_UNESCAPED_UNICODE | J
                 const sku = r.sku.replace(/"/g, '""');
                 const barcode = r.itemNumber.replace(/"/g, '""');
                 const cat = r.category.replace(/"/g, '""');
-                csvLines.push(`"${i + 1}","${sku}","${barcode}","${cat}","${r.priceStr}","${r.availQty}","${r.scannedQty}","${r.diffQty}"`);
+                csvLines.push(`"${i + 1}","${sku}","${barcode}","${cat}","${r.priceStr}","${r.actualQty}","${r.availQty}","${r.scannedQty}","${r.diffQty}"`);
             }
 
             const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
